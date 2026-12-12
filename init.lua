@@ -161,6 +161,24 @@ local function is_hidden(rel)
   return rel:sub(1, 1) == "." or rel:find("/.", 1, true) ~= nil
 end
 
+-- Settings -------------------------------------------------------------------
+
+-- A JSON settings file in the vault (`.obsidian/app.json`, say) as a table;
+-- empty when missing or invalid.
+local function json_settings(v, rel)
+  local text = fs.read(v.root .. "/" .. rel)
+  local settings = text and json.decode(text)
+  return type(settings) == "table" and settings or {}
+end
+
+-- String value of `key` in the vault's .vscode/settings.json, where Foam's
+-- settings live, or nil. VS Code allows comments there, so the value is found
+-- rather than decoded.
+local function vscode_setting(v, key)
+  local settings = fs.read(v.root .. "/.vscode/settings.json")
+  return settings and settings:match('"' .. (key:gsub("%.", "%%.")) .. '"%s*:%s*"([^"]*)"')
+end
+
 -- Parsing ------------------------------------------------------------------
 
 -- Splits the text between `[[` and `]]` (`target#subpath|alias`).
@@ -1146,8 +1164,7 @@ end
 -- Foam's templates folder: `foam.templates.folder` from .vscode/settings.json,
 -- else .foam/templates, from the vault root.
 local function foam_templates_dir(v)
-  local settings = fs.read(v.root .. "/.vscode/settings.json")
-  local folder = settings and settings:match('"foam%.templates%.folder"%s*:%s*"([^"]*)"')
+  local folder = vscode_setting(v, "foam.templates.folder")
   return v.root .. "/" .. (folder and clean_path(folder) or ".foam/templates")
 end
 
@@ -1185,9 +1202,9 @@ local function foam_template_note(v, name, builtin, title, source_rel, fallback_
 end
 
 -- The note Foam creates for an unresolved `link`, from new-note.md; its title
--- is the link target without `.md`. See foam_template_note.
+-- is `link.title`, else the link target without `.md`. See foam_template_note.
 local function foam_note(v, link, source_rel, fallback_rel)
-  local title = link.target:gsub("%.[mM][dD]$", "")
+  local title = link.title or link.target:gsub("%.[mM][dD]$", "")
   return foam_template_note(v, "new-note", NEW_NOTE_TEMPLATE, title, source_rel, fallback_rel, local_time())
 end
 
@@ -1273,11 +1290,7 @@ end
 -- YYYY-MM-DD; slashes make folders) inside `folder`, with the note at
 -- `template` (found like a link) as its content. Empty without a template.
 local function obsidian_daily_note(v, t)
-  local text = fs.read(v.root .. "/.obsidian/daily-notes.json")
-  local config = text and json.decode(text)
-  if type(config) ~= "table" then
-    config = {}
-  end
+  local config = json_settings(v, ".obsidian/daily-notes.json")
   local format = type(config.format) == "string" and trim(config.format) ~= "" and trim(config.format) or DAILY_FORMAT
   local folder = type(config.folder) == "string" and trim(config.folder) or ""
   local name = dayjs_format(format, t)
@@ -1309,9 +1322,8 @@ local function new_note_folder(v, source_rel)
   if v.kind ~= "obsidian" then
     return ""
   end
-  local text = fs.read(v.root .. "/.obsidian/app.json")
-  local config = text and json.decode(text)
-  local location = type(config) == "table" and config.newFileLocation
+  local config = json_settings(v, ".obsidian/app.json")
+  local location = config.newFileLocation
   if location == "current" then
     return dirname(source_rel) or ""
   elseif location == "folder" and type(config.newFileFolderPath) == "string" then
@@ -1547,6 +1559,266 @@ local function open_daily_note(days)
   end
 end
 
+-- Inserting links ----------------------------------------------------------
+
+local function encode_path(path)
+  return (path:gsub("%%", "%%25"):gsub(" ", "%%20"))
+end
+
+-- How the vault writes new links: { markdown, style }. Foam reads
+-- `foam.completion.linkFormat`; Obsidian vaults "Use [[Wikilinks]]"
+-- (`useMarkdownLinks`) and "New link format" (`newLinkFormat`: shortest,
+-- relative or absolute) from .obsidian/app.json.
+local function link_style(v)
+  if v.kind == "foam" then
+    return { markdown = vscode_setting(v, "foam.completion.linkFormat") == "link", style = "foam" }
+  end
+  local config = json_settings(v, ".obsidian/app.json")
+  local style = config.newLinkFormat
+  if style ~= "relative" and style ~= "absolute" then
+    style = "shortest"
+  end
+  return { markdown = config.useMarkdownLinks == true, style = style }
+end
+
+-- The path a new link from `source_rel` names the note at `rel` by, with
+-- `.md`: Foam's identifier (the folder's name for an index.md or README.md
+-- it opens), the path from the linking note (relative), from the vault root
+-- (absolute), or the name alone when no other file has it, else the path from
+-- the vault root (shortest). Markdown links in Foam are relative.
+local function link_path(v, source_rel, rel, style)
+  local source_dir = dirname(source_rel) or ""
+  if style.style == "relative" or (style.style == "foam" and style.markdown) then
+    return relative_path(source_dir, rel)
+  elseif style.style == "absolute" then
+    return rel
+  elseif style.style == "foam" then
+    local folder = dirname(rel)
+    local name = basename(rel):lower()
+    if folder and (name == "index.md" or name == "readme.md")
+      and resolve(v, basename(folder), source_rel) == rel then
+      return basename(folder)
+    end
+    return identifier(v, rel) .. ".md"
+  end
+  local same_name = v.by_name[basename(link_key(rel))]
+  return (same_name and #same_name == 1) and basename(rel) or rel
+end
+
+-- Text of a new link from `source_rel` to the note at `rel`, written as the
+-- vault writes links (see link_style), with `label` as its text when given.
+-- A wikilink only shows `label` (`[[name|label]]`) when it differs from the
+-- name. A link that would not resolve to `rel` names it from the vault root.
+local function format_link(v, source_rel, rel, label)
+  local style = link_style(v)
+  local path = link_path(v, source_rel, rel, style)
+  local target = style.markdown and path or path:gsub("%.[mM][dD]$", "")
+  if resolve_link(v, { target = target, markdown = style.markdown }, source_rel) ~= rel then
+    path = "/" .. rel
+    target = style.markdown and path or path:gsub("%.[mM][dD]$", "")
+  end
+  if style.markdown then
+    return "[" .. (label or basename(rel):gsub("%.[mM][dD]$", "")) .. "](" .. encode_path(target) .. ")"
+  end
+  return "[[" .. target .. ((label and label ~= target) and ("|" .. label) or "") .. "]]"
+end
+
+-- Puts `text` in place of the selection `selection` (from editor.selection),
+-- or at `cursor` without one, and moves the cursor after it.
+local function insert_text(text, selection, cursor)
+  local line, col = cursor.line, cursor.col
+  if selection.active then
+    line, col = selection.start_line, selection.start_col
+    editor.replace(line, col, selection.end_line, selection.end_col, text)
+  else
+    editor.insert(line, col, text)
+  end
+  editor.set_cursor(line, col + editor.byte_to_col(text, #text + 1) - 1)
+end
+
+-- Selected text when the selection is on one line: "" without a selection,
+-- nil when it spans lines.
+local function one_line_selection(selection)
+  if not selection.active then
+    return ""
+  end
+  if selection.start_line ~= selection.end_line then
+    return nil
+  end
+  return editor.selection_text()
+end
+
+-- How well `rel` matches the lowercase `query`, lower being better, or nil:
+-- inside the note's name first, then inside its path, then the query's
+-- characters in order anywhere in the path, tighter spans first.
+local function match_score(rel, query)
+  local path = display_name(rel):lower()
+  local at = basename(path):find(query, 1, true)
+  if at then
+    return at
+  end
+  at = path:find(query, 1, true)
+  if at then
+    return 1000 + at
+  end
+  local first, pos = nil, 0
+  for i = 1, #query do
+    pos = path:find(query:sub(i, i), pos + 1, true)
+    if not pos then
+      return nil
+    end
+    first = first or pos
+  end
+  return 2000 + pos - first
+end
+
+-- Vault notes matching `query` (see match_score), best first, at most `limit`.
+local function matching_notes(v, query, limit)
+  local query_lower = trim(query):lower()
+  local matches = {}
+  for rel, file in pairs(v.files) do
+    if file.is_note then
+      local score = query_lower == "" and 0 or match_score(rel, query_lower)
+      if score then
+        matches[#matches + 1] = { rel = rel, score = score }
+      end
+    end
+  end
+  table.sort(matches, function(a, b)
+    if a.score ~= b.score then
+      return a.score < b.score
+    end
+    if #a.rel ~= #b.rel then
+      return #a.rel < #b.rel
+    end
+    return a.rel < b.rel
+  end)
+  local notes = {}
+  for i = 1, math.min(limit, #matches) do
+    notes[i] = matches[i].rel
+  end
+  return notes
+end
+
+local PICKER_LIMIT = 100
+
+-- Insert Link: picks a note in a dialog and links to it at the cursor. A
+-- selection on one line becomes the link's text. Enter in the search box
+-- takes the best match, or with none links to the typed name (following that
+-- link creates the note).
+local function insert_link()
+  local v = state.vault
+  local source = active_source()
+  if not source then
+    ttt.notify("VaulTTT: the active file is not in an indexed vault", "warn")
+    return
+  end
+  local selection, cursor = editor.selection(), editor.cursor()
+  local label = one_line_selection(selection)
+  if not label then
+    ttt.notify("VaulTTT: select text on one line to use it as the link's text", "warn")
+    return
+  end
+  if label == "" then
+    label = nil
+  end
+  local query, matches = "", matching_notes(v, "", PICKER_LIMIT)
+
+  local function choose(rel)
+    ttt.close_dialog()
+    insert_text(format_link(v, source, rel, label), selection, cursor)
+  end
+
+  local function choose_name(name)
+    ttt.close_dialog()
+    local style = link_style(v)
+    local text
+    if style.markdown then
+      text = "[" .. (label or name) .. "](" .. encode_path(name .. ".md") .. ")"
+    else
+      text = "[[" .. name .. ((label and label ~= name) and ("|" .. label) or "") .. "]]"
+    end
+    insert_text(text, selection, cursor)
+  end
+
+  ttt.open_dialog({
+    title = "Insert Link",
+    width = 70,
+    height = 16,
+    render = function(panel)
+      panel:input({
+        placeholder = "Search notes",
+        autofocus = true,
+        on_change = function(text)
+          query = text
+          matches = matching_notes(v, text, PICKER_LIMIT)
+          panel:redraw()
+        end,
+        on_submit = function()
+          if matches[1] then
+            choose(matches[1])
+          elseif trim(query) ~= "" then
+            choose_name(trim(query))
+          end
+        end,
+      })
+      local items = {}
+      for i, rel in ipairs(matches) do
+        items[i] = { id = rel, label = display_name(rel) }
+      end
+      if #items == 0 and trim(query) ~= "" then
+        panel:label({ text = "No note matches; Enter links to \"" .. trim(query) .. "\"", style = "muted" })
+      end
+      panel:list({
+        items = items,
+        on_command = function(command, node)
+          if command == "activate" then
+            choose(node.id)
+          end
+        end,
+      })
+    end,
+  })
+end
+
+-- Characters a note's file name cannot hold, in Obsidian and in links.
+local UNSAFE_NAME_CHARACTERS = '[\\/:*?"<>|#%^%[%]]'
+
+-- New Note from Selection: the selected text (on one line) becomes a note's
+-- title and is replaced by a link to the note, which is created as following
+-- an unresolved link would, or found when one has that name already. The
+-- cursor stays in the current note.
+local function new_note_from_selection()
+  local v = state.vault
+  local source = active_source()
+  if not source then
+    ttt.notify("VaulTTT: the active file is not in an indexed vault", "warn")
+    return
+  end
+  local selection, cursor = editor.selection(), editor.cursor()
+  local selected = one_line_selection(selection) or ""
+  local title = trim(selected)
+  if title == "" then
+    ttt.notify("VaulTTT: select the new note's title on one line", "warn")
+    return
+  end
+  local link = { target = (title:gsub(UNSAFE_NAME_CHARACTERS, "-")), subpath = "", title = title }
+  local rel = resolve_link(v, link, source)
+  if not rel then
+    local note, problem = planned_note(v, link, source)
+    if not (note and create_note(v, note)) then
+      if problem then
+        ttt.notify("VaulTTT: " .. problem, "warn")
+      end
+      return
+    end
+    rel = note.rel
+  end
+  -- Spaces selected around the title stay around the link.
+  local before, after = selected:match("^(%s*)"), selected:match("(%s*)$")
+  insert_text(before .. format_link(v, source, rel, title) .. after, selection, cursor)
+end
+
 local function reindex()
   local v = state.pending or state.vault
   if not v then
@@ -1577,6 +1849,8 @@ ttt.register({
     { id = "vaulttt.followLink", title = "Follow Link", handler = follow_link },
     { id = "vaulttt.showPanel", title = "Show Vault Panel", handler = show_panel },
     { id = "vaulttt.reindex", title = "Reindex Vault", handler = reindex },
+    { id = "vaulttt.insertLink", title = "Insert Link", handler = insert_link },
+    { id = "vaulttt.newNoteFromSelection", title = "New Note from Selection", handler = new_note_from_selection },
     { id = "vaulttt.dailyNote", title = "Open Today's Daily Note", handler = function()
       open_daily_note(0)
     end },
@@ -1588,6 +1862,8 @@ ttt.register({
     end },
   },
   keybindings = {
+    { key = "ctrl+k w", command = "vaulttt.insertLink" },
+    { key = "ctrl+k n", command = "vaulttt.newNoteFromSelection" },
     { key = "ctrl+k g", command = "vaulttt.followLink" },
     { key = "ctrl+k v", command = "vaulttt.showPanel" },
     { key = "ctrl+k d", command = "vaulttt.dailyNote" },

@@ -20,6 +20,8 @@ The folder must be named `vaulttt`, matching the manifest `name`. TTT asks you t
   - Unresolved links across the vault, grouped by target.
   - Enter or click opens the linking line.
 - **Follow link** (`Ctrl+K G`, or **Follow Link** in the right-click menu on a link): opens the wikilink or Markdown link and jumps to the `#heading` or `#^block-id` it names. Following an unresolved link creates the note (see below).
+- **Insert Link** (`Ctrl+K W`): pick a note from a searchable list and insert a link to it at the cursor (see below).
+- **New Note from Selection** (`Ctrl+K N`): turn the selected text into a link to a new note with that title (see below).
 - **Daily notes** (`Ctrl+K D` for today; **Open Yesterday's Daily Note** and **Open Tomorrow's Daily Note** in the command palette): opens the day's note, creating it from your Obsidian or Foam daily-note settings (see below).
 - **Status bar:** shows the vault kind, name and note count. Click it to show the panel.
 - **Reindexing:** saving a note reindexes it. Run **VaulTTT: Reindex Vault** after you create, rename or delete files outside TTT.
@@ -78,6 +80,19 @@ In Foam workspaces the new note comes from `new-note.md` in Foam's templates fol
 - **`foam_template` frontmatter:** `filepath` picks where the note goes (from the vault root unless it is an absolute path inside the vault) and is removed from the note with the rest of the `foam_template` block.
 - **Links are retargeted** when the note lands where the link can't find it (a `filepath` such as `inbox/${FOAM_SLUG}.md`), as Foam does: a wikilink gets the note's shortest unique name, keeping its `#section` and `|alias`; an inline Markdown link gets the path from the linking note. The linking note is left unsaved. Reference links are not changed; a warning says so.
 - JavaScript templates (`new-note.js`) are not run; a warning says so.
+
+### Inserting links
+
+**Insert Link** opens a list of the vault's notes. Type to filter it: matches in a note's name come first, then in its path, then notes whose path holds the typed letters in order. Enter in the search box takes the first match; Tab moves into the list, where Enter takes the selected note. With no match, Enter links to the typed name, and following that link creates the note. Text selected on one line becomes the link's text (`[[Note|selected text]]`).
+
+**New Note from Selection** takes the selected text (on one line) as a title, creates the note as following an unresolved link would (location, Foam templates), and replaces the selection with a link to it. A note that already has that name is linked instead. Characters a file name can't hold (`\ / : * ? " < > | # ^ [ ]`) become `-`, and the link keeps the original text as its label. The cursor stays in the current note.
+
+Both write links the way the vault does:
+
+- **Foam:** wikilinks with the note's shortest unique name (a folder's name for an `index.md` or `README.md` the folder link opens). With `foam.completion.linkFormat` set to `link`, Markdown links with the path from the linking note.
+- **Obsidian:** **Use [[Wikilinks]]** (`useMarkdownLinks` in `.obsidian/app.json`) chooses wikilinks or Markdown links; **New link format** (`newLinkFormat`) chooses the name alone when no other file has it, else the path from the vault root (shortest, the default), the path from the linking note (relative), or the path from the vault root (absolute).
+
+A link that would not reach the note under the vault's resolution rules names it from the vault root instead (`[[/Folder/Name]]`).
 
 ### Daily notes
 

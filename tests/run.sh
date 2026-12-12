@@ -37,7 +37,18 @@ repeat_key() { # KEY COUNT: "key KEY; " COUNT times, for --exec scripts
 }
 
 expect_file() { # NAME PATH CONTENT: PATH exists and holds CONTENT (trailing newlines ignored)
-  if [[ -f "$2" && "$(cat "$2")" == "$3" ]]; then pass "$1"; else fail "$1: $2 missing or not '$3'"; fi
+  if [[ -f "$2" && "$(cat "$2")" == "$3" ]]; then
+    pass "$1"
+  else
+    fail "$1: $2"
+    [[ -f "$2" ]] && diff <(printf '%s\n' "$3") "$2" || true
+  fi
+}
+
+# select_line LINE COUNT: --exec keys selecting COUNT characters from the
+# start of LINE.
+select_line() {
+  printf '%s key home; %s' "$(repeat_key down $(($1 - 1)))" "$(repeat_key shift+right "$2")"
 }
 
 screen_pos() { # FILE TEXT: "COLUMN ROW" (0-based) where TEXT starts on a screenshot
@@ -323,6 +334,68 @@ expect_file "FOAM_PREVIOUS_DAILY_NOTE names the latest earlier daily note" "$fd/
   "# $today $(LC_ALL=C date +%A)
 
 Previously: [[$(date -d yesterday +%m-%d)]] in no folder"
+
+# Insert Link picker: Enter takes the best match; Tab moves to the list.
+il="$work/insert"
+cp -r "$here/fixtures/vault" "$il"
+printf '# Scratch\nA: \nB: \nthe plan\nD: \nE: \nF: \nFresh Idea today\nHome\nWhat: next?\n' > "$il/Projects/Scratch.md"
+pick() { # LINE QUERY [EXTRA KEYS]: open the picker at the end of LINE, search QUERY
+  printf '%s key end; key ctrl+k w; wait 100; type "%s"; wait 100; %s key enter; wait 100;' \
+    "$(repeat_key down $(($1 - 1)))" "$2" "${3:-}"
+}
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(pick 2 road) exec \"Save All\""
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(pick 3 beta 'key tab; key down;') exec \"Save All\""
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(select_line 4 8) key ctrl+k w; wait 100; type \"beta\"; wait 100; key enter; wait 100; exec \"Save All\""
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(pick 5 'Brand New Idea') exec \"Save All\""
+printf '{"useMarkdownLinks": true, "newLinkFormat": "relative"}\n' > "$il/.obsidian/app.json"
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(pick 6 road) $(pick 2 home) exec \"Save All\""
+expect_file "Insert Link: shortest names, full paths for shared names, selection as text, unknown names, Markdown links" \
+  "$il/Projects/Scratch.md" "# Scratch
+A: [[Road Map]]
+B: [[Archive/Beta]]
+[[Beta|the plan]]
+D: [[Brand New Idea]]
+E: [Road Map](Road%20Map.md)
+F: [Home](../Home.md)
+Fresh Idea today
+Home
+What: next?"
+
+# New Note from Selection: the selection becomes the note's title and a link.
+printf '{"newFileLocation": "folder", "newFileFolderPath": "Inbox"}\n' > "$il/.obsidian/app.json"
+run "$il" Projects/Scratch.md "wait-for \"7 notes\"; $(select_line 8 11) key ctrl+k n; wait-for \"created Inbox/Fresh Idea.md\"; exec \"Save All\"; debug $dump"
+expect_json "New Note from Selection stays in the note" "$dump" '.tabs[.active_tab].path' "$il/Projects/Scratch.md"
+run "$il" Projects/Scratch.md "wait-for \"8 notes\"; $(select_line 9 4) key ctrl+k n; wait 200; exec \"Save All\""
+run "$il" Projects/Scratch.md "wait-for \"8 notes\"; $(select_line 10 11) key ctrl+k n; wait-for \"created Inbox/What- next-.md\"; exec \"Save All\""
+expect_file "New Note from Selection links new and existing notes, keeps spacing, replaces unsafe characters" \
+  "$il/Projects/Scratch.md" "# Scratch
+A: [[Road Map]]
+B: [[Archive/Beta]]
+[[Beta|the plan]]
+D: [[Brand New Idea]]
+E: [Road Map](Road%20Map.md)
+F: [Home](../Home.md)
+[[Fresh Idea]] today
+[[Home]]
+[[What- next-|What: next?]]"
+expect_file "New Note from Selection creates the note in the new-note folder" "$il/Inbox/Fresh Idea.md" ""
+if [[ -e "$il/Inbox/Home.md" ]]; then fail "an existing note is linked, not created"; else pass "an existing note is linked, not created"; fi
+
+# Foam: templates name the note, folder notes link by folder name, and
+# foam.completion.linkFormat "link" inserts relative Markdown links.
+fl="$work/foam-links"
+cp -r "$here/fixtures/foam" "$fl"
+mkdir -p "$fl/.foam/templates"
+printf -- "---\nfoam_template:\n  filepath: 'inbox/\${FOAM_SLUG}.md'\n---\n# \${FOAM_TITLE}\n" > "$fl/.foam/templates/new-note.md"
+printf '# New\nBig Plan\nP: \nT: \n' > "$fl/notes/new.md"
+run "$fl" notes/new.md "wait-for \"6 notes\"; $(select_line 2 8) key ctrl+k n; wait-for \"created inbox/big-plan.md\"; key up; $(pick 3 projects) exec \"Save All\""
+printf '{ "foam.completion.linkFormat": "link" }\n' > "$fl/.vscode/settings.json"
+run "$fl" notes/new.md "wait-for \"7 notes\"; $(pick 4 todo) exec \"Save All\""
+expect_file "Foam: template-named note, folder link, Markdown link format" "$fl/notes/new.md" "# New
+[[big-plan|Big Plan]]
+P: [[projects]]
+T: [todo](../work/todo.md)"
+expect_file "Foam: New Note from Selection applies new-note.md" "$fl/inbox/big-plan.md" "# Big Plan"
 
 # A file outside any vault leaves the panel empty.
 printf '# Loose\n' > "$work/loose.md"
