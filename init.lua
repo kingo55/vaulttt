@@ -462,6 +462,34 @@ local function resolve_link(v, link, source_rel)
   return resolve(v, link_target(v, link), source_rel)
 end
 
+-- Foam's identifier for `rel`: the fewest trailing path segments, without
+-- `.md`, that no other file ends with.
+local function identifier(v, rel)
+  local name = rel:gsub("%.[mM][dD]$", "")
+  local segments = {}
+  for segment in name:gmatch("[^/]+") do
+    segments[#segments + 1] = segment
+  end
+  local others = v.by_name[basename(link_key(rel))] or {}
+  for count = 1, #segments do
+    local candidate = table.concat(segments, "/", #segments - count + 1)
+    local key = candidate:lower()
+    local suffix = "/" .. key
+    local shared = false
+    for _, other in ipairs(others) do
+      local other_key = link_key(other)
+      if other ~= rel and (other_key == key or other_key:sub(-#suffix) == suffix) then
+        shared = true
+        break
+      end
+    end
+    if not shared then
+      return candidate
+    end
+  end
+  return name
+end
+
 local function by_location(a, b)
   if a.source ~= b.source then
     return a.source < b.source
@@ -749,6 +777,45 @@ local function days_from_civil(year, month, day)
   return era * 146097 + day_of_era - 719468
 end
 
+-- Year, month and day of a count of days from 1970-01-01 (Hinnant's
+-- civil_from_days).
+local function civil_from_days(days)
+  days = days + 719468
+  local era = math.floor(days / 146097)
+  local day_of_era = days - era * 146097
+  local year_of_era = math.floor((day_of_era - math.floor(day_of_era / 1460)
+    + math.floor(day_of_era / 36524) - math.floor(day_of_era / 146096)) / 365)
+  local day_of_year = day_of_era
+    - (365 * year_of_era + math.floor(year_of_era / 4) - math.floor(year_of_era / 100))
+  local shifted_month = math.floor((5 * day_of_year + 2) / 153)
+  local day = day_of_year - math.floor((153 * shifted_month + 2) / 5) + 1
+  local month = shifted_month < 10 and shifted_month + 3 or shifted_month - 9
+  local year = year_of_era + era * 400 + (month <= 2 and 1 or 0)
+  return year, month, day
+end
+
+-- A local time `seconds` after 1970-01-01 00:00 local time, at a UTC offset
+-- of `offset` minutes.
+local function time_at(seconds, offset)
+  local days = math.floor(seconds / 86400)
+  local of_day = seconds - days * 86400
+  local year, month, day = civil_from_days(days)
+  return {
+    unix = seconds - offset * 60,
+    year = year, month = month, day = day,
+    hour = math.floor(of_day / 3600),
+    minute = math.floor(of_day % 3600 / 60),
+    second = of_day % 60,
+    days = days,
+    weekday = (days + 4) % 7, -- 0 is Sunday; 1970-01-01 was a Thursday
+    offset = offset,
+  }
+end
+
+local function local_seconds(t)
+  return t.days * 86400 + t.hour * 3600 + t.minute * 60 + t.second
+end
+
 -- The local date and time, read once so every variable in a note agrees. The
 -- sandbox's os.date has no weekday number or UTC offset, so both are derived.
 local function local_time()
@@ -758,16 +825,24 @@ local function local_time()
     fields[#fields + 1] = tonumber(n)
   end
   local year, month, day, hour, minute, second = unpack(fields)
-  local days = days_from_civil(year, month, day)
-  local local_seconds = days * 86400 + hour * 3600 + minute * 60 + second
-  return {
-    unix = unix,
-    year = year, month = month, day = day,
-    hour = hour, minute = minute, second = second,
-    days = days,
-    weekday = (days + 4) % 7, -- 0 is Sunday; 1970-01-01 was a Thursday
-    offset = math.floor((local_seconds - unix) / 60 + 0.5), -- minutes east of UTC
-  }
+  local seconds = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+  return time_at(seconds, math.floor((seconds - unix) / 60 + 0.5))
+end
+
+-- `t` moved by `amount` of `unit`: "y", "q", "M" (months, clamping the day to
+-- the month's length), "w", "d", "h", "m" (minutes) or "s". The UTC offset
+-- stays as it is.
+local function shift_time(t, amount, unit)
+  if unit == "y" or unit == "q" or unit == "M" then
+    local months = t.year * 12 + t.month - 1 + amount * (unit == "y" and 12 or unit == "q" and 3 or 1)
+    local year, month = math.floor(months / 12), months % 12 + 1
+    local next_year, next_month = math.floor((months + 1) / 12), (months + 1) % 12 + 1
+    local length = days_from_civil(next_year, next_month, 1) - days_from_civil(year, month, 1)
+    local days = days_from_civil(year, month, math.min(t.day, length))
+    return time_at(days * 86400 + local_seconds(t) - t.days * 86400, t.offset)
+  end
+  local seconds = ({ w = 604800, d = 86400, h = 3600, m = 60, s = 1 })[unit]
+  return time_at(local_seconds(t) + amount * seconds, t.offset)
 end
 
 -- ISO 8601 week number and week-numbering year: the week of the Thursday in
@@ -1002,11 +1077,12 @@ local function split_foam_template(text)
 end
 
 -- Template variables for a note titled `title`, created from `source_rel`
+-- (nil for daily notes, which leaves FOAM_CURRENT_DIR unknown, as in Foam)
 -- at `rel` (nil while the template's own filepath is worked out): Foam's,
 -- and VS Code's that make sense outside an editor. Selection, clipboard and
--- current-line variables are empty.
-local function template_lookup(v, title, source_rel, rel, t)
-  local source_dir = dirname(source_rel)
+-- current-line variables are empty. `extra` adds or overrides values.
+local function template_lookup(v, title, source_rel, rel, t, extra)
+  local source_dir = source_rel and (dirname(source_rel) or "")
   local week, week_year = iso_week(t)
   local day_name = DAY_NAMES[t.weekday + 1]
   local month_name = MONTH_NAMES[t.month]
@@ -1015,14 +1091,11 @@ local function template_lookup(v, title, source_rel, rel, t)
     FOAM_TITLE_SAFE = (title:gsub("[/\\#%%&{}<>?*$!'\":@+`|=]", "-")),
     FOAM_SLUG = heading_slug(title),
     FOAM_SELECTED_TEXT = "",
-    FOAM_CURRENT_DIR = source_dir and (v.root .. "/" .. source_dir) or v.root,
+    FOAM_CURRENT_DIR = source_dir and (source_dir == "" and v.root or (v.root .. "/" .. source_dir)),
     FOAM_DATE_DAY_ISO = tostring((t.weekday + 6) % 7 + 1),
     FOAM_DATE_WEEK = string.format("%02d", week),
     FOAM_DATE_WEEK_YEAR = tostring(week_year),
     CURRENT_TIMEZONE_OFFSET = format_offset(t.offset, ":"),
-    RANDOM = string.format("%06d", tonumber(crypto.random_bytes(3), 16) % 1000000),
-    RANDOM_HEX = crypto.random_bytes(3),
-    UUID = crypto.uuid(),
     WORKSPACE_NAME = v.name,
     WORKSPACE_FOLDER = v.root,
     TM_SELECTED_TEXT = "",
@@ -1053,9 +1126,18 @@ local function template_lookup(v, title, source_rel, rel, t)
     values.TM_FILEPATH = v.root .. "/" .. rel
     values.RELATIVE_FILEPATH = rel
   end
+  for name, value in pairs(extra or {}) do
+    values[name] = value
+  end
   return function(name, default)
     if name == "FOAM_DATE_FORMAT" then
       return dayjs_format(default or DEFAULT_DATE_FORMAT, t)
+    elseif name == "RANDOM" then
+      return string.format("%06d", tonumber(crypto.random_bytes(3), 16) % 1000000)
+    elseif name == "RANDOM_HEX" then
+      return crypto.random_bytes(3)
+    elseif name == "UUID" then
+      return crypto.uuid()
     end
     return values[name]
   end
@@ -1081,31 +1163,141 @@ local function template_path(v, filepath)
   return path
 end
 
--- The note Foam creates for an unresolved `link`: { rel, content, warning },
--- or nil and a message. The workspace's new-note.md template, else Foam's
--- built-in one, gives the content; the template's `filepath`, else
--- `fallback_rel`, the path. The title is the link target without `.md`.
-local function foam_note(v, link, source_rel, fallback_rel)
-  local title = link.target:gsub("%.[mM][dD]$", "")
-  local t = local_time()
+-- A note from Foam template `name` (`new-note` or `daily-note`) in the
+-- templates folder, else from `builtin`: { rel, content, warning }, or nil and
+-- a message. The template's `filepath` gives the path, else `fallback_rel`.
+-- `title`, `source_rel`, `t` and `extra` are as for template_lookup.
+local function foam_template_note(v, name, builtin, title, source_rel, fallback_rel, t, extra)
   local dir = foam_templates_dir(v)
-  local warning = fs.exists(dir .. "/new-note.js")
-    and "new-note.js templates are not supported" or nil
-  local template = fs.read(dir .. "/new-note.md")
-  if not template then
-    local lookup = template_lookup(v, title, source_rel, fallback_rel, t)
-    return { rel = fallback_rel, content = render_snippet(NEW_NOTE_TEMPLATE, lookup), warning = warning }
-  end
+  local warning = fs.exists(dir .. "/" .. name .. ".js")
+    and (name .. ".js templates are not supported") or nil
+  local template = fs.read(dir .. "/" .. name .. ".md") or builtin
   local rel = fallback_rel
-  local metadata = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, nil, t)))
+  local metadata = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, nil, t, extra)))
   if metadata.filepath and metadata.filepath ~= "" then
     rel = template_path(v, metadata.filepath)
     if not rel then
       return nil, "the template's filepath " .. metadata.filepath .. " is outside the vault"
     end
   end
-  local _, content = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, rel, t)))
+  local _, content = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, rel, t, extra)))
   return { rel = rel, content = content, warning = warning }
+end
+
+-- The note Foam creates for an unresolved `link`, from new-note.md; its title
+-- is the link target without `.md`. See foam_template_note.
+local function foam_note(v, link, source_rel, fallback_rel)
+  local title = link.target:gsub("%.[mM][dD]$", "")
+  return foam_template_note(v, "new-note", NEW_NOTE_TEMPLATE, title, source_rel, fallback_rel, local_time())
+end
+
+-- Daily notes --------------------------------------------------------------
+
+local DAILY_FORMAT = "YYYY-MM-DD"
+-- How far back FOAM_PREVIOUS_DAILY_NOTE looks for an earlier daily note.
+local PREVIOUS_DAILY_NOTE_DAYS = 3660
+
+-- Foam's daily note for the day of `t`: from daily-note.md, else a `# date`
+-- heading, at the template's `filepath`, else journal/YYYY-MM-DD.md. The
+-- title is the date as YYYY-MM-DD. FOAM_PREVIOUS_DAILY_NOTE names the latest
+-- earlier daily note, found by working out the template's path for each
+-- earlier day, or is empty when there is none.
+local function foam_daily_note(v, t)
+  local function title_of(day)
+    return dayjs_format(DAILY_FORMAT, day)
+  end
+  local title = title_of(t)
+  local extra = nil
+  local template = fs.read(foam_templates_dir(v) .. "/daily-note.md")
+  if template and template:find("FOAM_PREVIOUS_DAILY_NOTE", 1, true) then
+    local filepath = split_foam_template(template).filepath
+    local previous = ""
+    for back = 1, PREVIOUS_DAILY_NOTE_DAYS do
+      local day = shift_time(t, -back, "d")
+      local rel = "journal/" .. title_of(day) .. ".md"
+      if filepath and filepath ~= "" then
+        rel = template_path(v, render_snippet(filepath, template_lookup(v, title_of(day), nil, nil, day)))
+      end
+      if rel and v.files[rel] then
+        previous = identifier(v, rel)
+        break
+      end
+    end
+    extra = { FOAM_PREVIOUS_DAILY_NOTE = previous }
+  end
+  return foam_template_note(v, "daily-note", "# ${FOAM_TITLE}\n", title, nil,
+    "journal/" .. title .. ".md", t, extra)
+end
+
+-- Renders an Obsidian daily-note template for the day of `t`, as the Daily
+-- notes plugin does: `{{date}}` and `{{title}}` become the note's name,
+-- `{{time}}` the time as HH:mm, `{{date:FORMAT}}` and `{{time:FORMAT}}` the
+-- day with the current time in a Moment format, optionally moved first
+-- (`{{date+1d:FORMAT}}`), and `{{yesterday}}` and `{{tomorrow}}` those days'
+-- names. Unknown `{{...}}` stay as they are.
+local function render_obsidian_template(text, name, format, t)
+  return (text:gsub("{{(.-)}}", function(inner)
+    local word = trim(inner):lower()
+    if word == "date" or word == "title" then
+      return name
+    elseif word == "time" then
+      return dayjs_format("HH:mm", t)
+    elseif word == "yesterday" then
+      return dayjs_format(format, shift_time(t, -1, "d"))
+    elseif word == "tomorrow" then
+      return dayjs_format(format, shift_time(t, 1, "d"))
+    end
+    local kind, rest = inner:match("^%s*(%a%a%a%a)(.*)$")
+    if not (kind and (kind:lower() == "date" or kind:lower() == "time")) then
+      return nil
+    end
+    local when = t
+    local amount, unit, after = rest:match("^%s*([+-]%d+)([yqmwdhsYQMWDHS])(.*)$")
+    if amount then
+      -- As in Moment, `M` is months and `m` minutes.
+      when = shift_time(t, tonumber(amount), unit == "M" and "M" or unit:lower())
+      rest = after
+    end
+    local custom = rest:match("^%s*:(.+)$")
+    if custom then
+      return dayjs_format(trim(custom), when)
+    elseif trim(rest) == "" then
+      return dayjs_format(format, when)
+    end
+    return nil
+  end))
+end
+
+-- Obsidian's daily note for the day of `t`, from the Daily notes settings in
+-- .obsidian/daily-notes.json: named in `format` (a Moment format, default
+-- YYYY-MM-DD; slashes make folders) inside `folder`, with the note at
+-- `template` (found like a link) as its content. Empty without a template.
+local function obsidian_daily_note(v, t)
+  local text = fs.read(v.root .. "/.obsidian/daily-notes.json")
+  local config = text and json.decode(text)
+  if type(config) ~= "table" then
+    config = {}
+  end
+  local format = type(config.format) == "string" and trim(config.format) ~= "" and trim(config.format) or DAILY_FORMAT
+  local folder = type(config.folder) == "string" and trim(config.folder) or ""
+  local name = dayjs_format(format, t)
+  local rel = clean_path(folder .. "/" .. name)
+  if not rel or rel == "" then
+    return nil, "the daily note folder " .. folder .. " is outside the vault"
+  end
+  if rel:sub(-3) ~= ".md" then
+    rel = rel .. ".md"
+  end
+  local template = type(config.template) == "string" and trim(config.template) or ""
+  if template == "" then
+    return { rel = rel, content = "" }
+  end
+  local template_rel = resolve(v, template, "")
+  local content = template_rel and fs.read(v.root .. "/" .. template_rel)
+  if not content then
+    return { rel = rel, content = "", warning = "template " .. template .. " not found" }
+  end
+  return { rel = rel, content = render_obsidian_template(content, name, format, t) }
 end
 
 -- Commands -----------------------------------------------------------------
@@ -1192,34 +1384,6 @@ local function create_note(v, note)
   return true
 end
 
--- Foam's identifier for `rel`: the fewest trailing path segments, without
--- `.md`, that no other file ends with.
-local function identifier(v, rel)
-  local name = rel:gsub("%.[mM][dD]$", "")
-  local segments = {}
-  for segment in name:gmatch("[^/]+") do
-    segments[#segments + 1] = segment
-  end
-  local others = v.by_name[basename(link_key(rel))] or {}
-  for count = 1, #segments do
-    local candidate = table.concat(segments, "/", #segments - count + 1)
-    local key = candidate:lower()
-    local suffix = "/" .. key
-    local shared = false
-    for _, other in ipairs(others) do
-      local other_key = link_key(other)
-      if other ~= rel and (other_key == key or other_key:sub(-#suffix) == suffix) then
-        shared = true
-        break
-      end
-    end
-    if not shared then
-      return candidate
-    end
-  end
-  return name
-end
-
 -- Path from folder `from_dir` to vault-relative `to`, for a Markdown link.
 local function relative_path(from_dir, to)
   local from, dest = {}, {}
@@ -1243,13 +1407,13 @@ local function relative_path(from_dir, to)
   return table.concat(parts, "/")
 end
 
--- Points `link`, the link under the cursor, at the note created at `rel`, as
--- Foam does when a template's filepath puts a placeholder's note elsewhere:
--- a wikilink gets the note's identifier, an inline Markdown link the path
--- from the linking note. Reference links, defined on another line, are left
--- as they are; returns false for them.
+-- Points `link` (from link_at) at the note created at `rel`, as Foam does
+-- when a template's filepath puts a placeholder's note elsewhere: a wikilink
+-- gets the note's identifier, an inline Markdown link the path from the
+-- linking note. Reference links, defined on another line, are left as they
+-- are; returns false for them.
 local function retarget_link(v, link, source_rel, rel)
-  local line = editor.current_line()
+  local line = link.text
   local raw = line:sub(link.start, link.stop - 1)
   local updated
   if not link.markdown then
@@ -1272,36 +1436,34 @@ local function retarget_link(v, link, source_rel, rel)
     end
     updated = head .. dest .. ")"
   end
-  local number = editor.cursor().line
-  editor.replace(number, editor.byte_to_col(line, link.start), number,
+  editor.replace(link.line_number, editor.byte_to_col(line, link.start), link.line_number,
     editor.byte_to_col(line, link.stop), updated)
   return true
 end
 
--- The link (see scan_line) under the cursor, or nil.
-local function link_at_cursor()
-  local line = editor.current_line()
-  local byte = editor.col_to_byte(line, editor.cursor().col)
+-- The link (see scan_line) at 1-based `line_number` and rune column `col` of
+-- the active buffer, with its `line_number` and line `text`, or nil.
+local function link_at(line_number, col)
+  local line = editor.get_line(line_number)
+  local byte = editor.col_to_byte(line, col)
   for _, link in ipairs(scan_line(line, definitions(editor.buffer_lines()))) do
     if byte >= link.start and byte < link.stop then
+      link.line_number, link.text = line_number, line
       return link
     end
   end
   return nil
 end
 
-local function follow_link()
+-- Vault-relative path of the active file, or nil outside the indexed vault.
+local function active_source()
+  return relative(state.vault, normalize(editor.file_path()))
+end
+
+-- Opens what `link` (from link_at in the active file, `source`) points to,
+-- creating the note when there is none.
+local function follow(link, source)
   local v = state.vault
-  local source = relative(v, normalize(editor.file_path()))
-  if not source then
-    ttt.notify("VaulTTT: the active file is not in an indexed vault", "warn")
-    return
-  end
-  local link = link_at_cursor()
-  if not link then
-    ttt.notify("VaulTTT: no link under the cursor", "warn")
-    return
-  end
   local dest = link.target == "" and source or resolve_link(v, link, source)
   if not dest then
     local note, problem = planned_note(v, link, source)
@@ -1331,6 +1493,58 @@ local function follow_link()
     end
   end
   open_location(v, dest, line)
+end
+
+local function follow_link()
+  local source = active_source()
+  if not source then
+    ttt.notify("VaulTTT: the active file is not in an indexed vault", "warn")
+    return
+  end
+  local cursor = editor.cursor()
+  local link = link_at(cursor.line, cursor.col)
+  if not link then
+    ttt.notify("VaulTTT: no link under the cursor", "warn")
+    return
+  end
+  follow(link, source)
+end
+
+-- Right-click menu: Follow Link on a link in a vault note.
+local function context_menu(line_number, col)
+  local source = active_source()
+  local link = source and link_at(line_number, col)
+  if not link then
+    return {}
+  end
+  return {
+    { label = "Follow Link", on_select = function()
+      follow(link, source)
+    end },
+  }
+end
+
+-- Opens the daily note `days` from today, creating it when there is none.
+local function open_daily_note(days)
+  local v = state.vault
+  if not v then
+    ttt.notify("VaulTTT: open a note inside a vault first", "warn")
+    return
+  end
+  local t = shift_time(local_time(), days, "d")
+  local note, problem
+  if v.kind == "foam" then
+    note, problem = foam_daily_note(v, t)
+  else
+    note, problem = obsidian_daily_note(v, t)
+  end
+  if not note then
+    ttt.notify("VaulTTT: " .. problem, "warn")
+    return
+  end
+  if create_note(v, note) then
+    open_location(v, note.rel)
+  end
 end
 
 local function reindex()
@@ -1363,15 +1577,26 @@ ttt.register({
     { id = "vaulttt.followLink", title = "Follow Link", handler = follow_link },
     { id = "vaulttt.showPanel", title = "Show Vault Panel", handler = show_panel },
     { id = "vaulttt.reindex", title = "Reindex Vault", handler = reindex },
+    { id = "vaulttt.dailyNote", title = "Open Today's Daily Note", handler = function()
+      open_daily_note(0)
+    end },
+    { id = "vaulttt.dailyNoteYesterday", title = "Open Yesterday's Daily Note", handler = function()
+      open_daily_note(-1)
+    end },
+    { id = "vaulttt.dailyNoteTomorrow", title = "Open Tomorrow's Daily Note", handler = function()
+      open_daily_note(1)
+    end },
   },
   keybindings = {
     { key = "ctrl+k g", command = "vaulttt.followLink" },
     { key = "ctrl+k v", command = "vaulttt.showPanel" },
+    { key = "ctrl+k d", command = "vaulttt.dailyNote" },
   },
 })
 
 events.on("tab.change", on_active)
 events.on("file.save", reindex_path)
+editor.register_context_menu(context_menu)
 
 -- tab.change does not fire again after Plugins: Reload, so pick up the
 -- active file directly.

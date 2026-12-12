@@ -10,6 +10,8 @@ trap 'rm -rf "$work"' EXIT
 cp -r "$here/fixtures/vault" "$work/vault"
 cp -r "$here/fixtures/foam" "$work/foam"
 export TTT_CONFIG_DIR="$work/config"
+# screen_pos counts columns in characters, which needs a UTF-8 locale.
+export LC_ALL=C.UTF-8
 
 failures=0
 pass() { printf 'ok   %s\n' "$1"; }
@@ -36,6 +38,20 @@ repeat_key() { # KEY COUNT: "key KEY; " COUNT times, for --exec scripts
 
 expect_file() { # NAME PATH CONTENT: PATH exists and holds CONTENT (trailing newlines ignored)
   if [[ -f "$2" && "$(cat "$2")" == "$3" ]]; then pass "$1"; else fail "$1: $2 missing or not '$3'"; fi
+}
+
+screen_pos() { # FILE TEXT: "COLUMN ROW" (0-based) where TEXT starts on a screenshot
+  local row=0 line prefix
+  while IFS= read -r line; do
+    if [[ $line == *"$2"* ]]; then
+      prefix=${line%%"$2"*}
+      echo "${#prefix} $row"
+      return
+    fi
+    row=$((row + 1))
+  done < "$1"
+  echo "screen_pos: '$2' not on screen" >&2
+  return 1
 }
 
 expect_json() { # NAME FILE JQ_FILTER EXPECTED
@@ -245,6 +261,68 @@ run "$work/dotfoam" note.md "wait-for \"1 notes\"; screenshot $shot"
 expect_screen ".foam folder marks a Foam workspace" "$shot" "Foam dotfoam · 1 notes"
 run "$work/oxide" note.md "wait-for \"1 notes\"; screenshot $shot"
 expect_screen ".moxide.toml marks a vault" "$shot" "Markdown oxide · 1 notes"
+
+# Right-click menu: Follow Link on links only.
+run "$v" Home.md "wait-for \"6 notes\"; screenshot $shot"
+read -r col row < <(screen_pos "$shot" "[[Beta#Plan]]")
+read -r plain_col plain_row < <(screen_pos "$shot" "Also [[")
+run "$v" Home.md "wait-for \"6 notes\"; rclick $((col + 3)) $row; wait 100; screenshot $shot; key up; key enter; wait 200; debug $dump"
+expect_screen "right-click on a link offers Follow Link" "$shot" "Follow Link"
+expect_json "Follow Link from the menu opens the note" "$dump" '.tabs[.active_tab].path' "$v/Beta.md"
+expect_json "Follow Link from the menu jumps to the heading" "$dump" '.cursor.line' "2"
+run "$v" Home.md "wait-for \"6 notes\"; rclick $((plain_col + 1)) $plain_row; wait 100; screenshot $shot"
+reject_screen "right-click outside a link has no Follow Link" "$shot" "Follow Link"
+
+# Daily notes, Obsidian: today's note at the root by default, empty; the
+# Daily notes settings pick folder, name format and template.
+d="$work/daily"
+cp -r "$here/fixtures/vault" "$d"
+today=$(date +%Y-%m-%d)
+run "$d" Home.md "wait-for \"6 notes\"; key ctrl+k d; wait-for \"created $today.md\"; debug $dump"
+expect_file "Obsidian daily note defaults to an empty YYYY-MM-DD note at the root" "$d/$today.md" ""
+expect_json "today's daily note opens" "$dump" '.tabs[.active_tab].path' "$d/$today.md"
+printf 'keep me\n' > "$d/$today.md"
+run "$d" Home.md "wait-for \"7 notes\"; key ctrl+k d; wait 200; debug $dump"
+expect_json "an existing daily note opens" "$dump" '.tabs[.active_tab].path' "$d/$today.md"
+expect_file "an existing daily note is not overwritten" "$d/$today.md" "keep me"
+
+mkdir -p "$d/Templates"
+printf '{"folder": "Daily/", "format": "YYYY/MM/YYYY-MM-DD", "template": "Templates/Daily"}\n' > "$d/.obsidian/daily-notes.json"
+printf '{{date:dddd D MMMM YYYY}} | {{date+1w:YYYY-MM-DD}} | {{tomorrow}} | {{unknown}}\n' > "$d/Templates/Daily.md"
+tomorrow_path="Daily/$(date -d tomorrow +%Y/%m/%Y-%m-%d).md"
+run "$d" Home.md "wait-for \"8 notes\"; exec \"Open Tomorrow's Daily Note\"; wait-for \"created $tomorrow_path\""
+expect_file "Obsidian daily note settings and template variables" "$d/$tomorrow_path" \
+  "$(LC_ALL=C date -d tomorrow '+%A %-d %B %Y') | $(date -d '+8 days' +%F) | $(date -d '+2 days' +%Y/%m/%Y-%m-%d) | {{unknown}}"
+
+# Daily notes, Foam: journal/YYYY-MM-DD.md with a date heading by default;
+# daily-note.md sets path and content, and links the previous daily note.
+fd="$work/foam-daily"
+cp -r "$here/fixtures/foam" "$fd"
+run "$fd" inbox.md "wait-for \"5 notes\"; key ctrl+k d; wait-for \"created journal/$today.md\""
+expect_file "Foam daily note defaults to journal/YYYY-MM-DD.md" "$fd/journal/$today.md" "# $today"
+
+mkdir -p "$fd/.foam/templates"
+cat > "$fd/.foam/templates/daily-note.md" <<'EOF'
+---
+foam_template:
+  filepath: '/journal/${FOAM_DATE_YEAR}/${FOAM_DATE_MONTH}-${FOAM_DATE_DATE}.md'
+---
+# ${FOAM_TITLE} ${FOAM_DATE_DAY_NAME}
+
+Previously: [[${FOAM_PREVIOUS_DAILY_NOTE:nothing yet}]] in ${FOAM_CURRENT_DIR:no folder}
+EOF
+yesterday_path="journal/$(date -d yesterday +%Y/%m-%d).md"
+run "$fd" inbox.md "wait-for \"6 notes\"; exec \"Open Yesterday's Daily Note\"; wait-for \"created $yesterday_path\""
+expect_file "Foam daily template; no earlier daily note" "$fd/$yesterday_path" \
+  "# $(date -d yesterday +%F) $(LC_ALL=C date -d yesterday +%A)
+
+Previously: [[nothing yet]] in no folder"
+today_path="journal/$(date +%Y/%m-%d).md"
+run "$fd" inbox.md "wait-for \"7 notes\"; key ctrl+k d; wait-for \"created $today_path\""
+expect_file "FOAM_PREVIOUS_DAILY_NOTE names the latest earlier daily note" "$fd/$today_path" \
+  "# $today $(LC_ALL=C date +%A)
+
+Previously: [[$(date -d yesterday +%m-%d)]] in no folder"
 
 # A file outside any vault leaves the panel empty.
 printf '# Loose\n' > "$work/loose.md"

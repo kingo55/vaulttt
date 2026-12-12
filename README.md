@@ -19,7 +19,8 @@ The folder must be named `vaulttt`, matching the manifest `name`. TTT asks you t
   - Backlinks to the active note, with line numbers.
   - Unresolved links across the vault, grouped by target.
   - Enter or click opens the linking line.
-- **Follow link** (`Ctrl+K G`): opens the wikilink or Markdown link under the cursor and jumps to the `#heading` or `#^block-id` it names. Following an unresolved link creates the note (see below).
+- **Follow link** (`Ctrl+K G`, or **Follow Link** in the right-click menu on a link): opens the wikilink or Markdown link and jumps to the `#heading` or `#^block-id` it names. Following an unresolved link creates the note (see below).
+- **Daily notes** (`Ctrl+K D` for today; **Open Yesterday's Daily Note** and **Open Tomorrow's Daily Note** in the command palette): opens the day's note, creating it from your Obsidian or Foam daily-note settings (see below).
 - **Status bar:** shows the vault kind, name and note count. Click it to show the panel.
 - **Reindexing:** saving a note reindexes it. Run **VaulTTT: Reindex Vault** after you create, rename or delete files outside TTT.
 
@@ -77,6 +78,18 @@ In Foam workspaces the new note comes from `new-note.md` in Foam's templates fol
 - **`foam_template` frontmatter:** `filepath` picks where the note goes (from the vault root unless it is an absolute path inside the vault) and is removed from the note with the rest of the `foam_template` block.
 - **Links are retargeted** when the note lands where the link can't find it (a `filepath` such as `inbox/${FOAM_SLUG}.md`), as Foam does: a wikilink gets the note's shortest unique name, keeping its `#section` and `|alias`; an inline Markdown link gets the path from the linking note. The linking note is left unsaved. Reference links are not changed; a warning says so.
 - JavaScript templates (`new-note.js`) are not run; a warning says so.
+
+### Daily notes
+
+The daily-note commands open the note for that day and create it if it doesn't exist; an existing note is never overwritten. They need a vault: open one of its notes first.
+
+**Obsidian** (and `.moxide.toml`/`.marksman.toml` vaults) read the Daily notes settings in `.obsidian/daily-notes.json`:
+
+- `format`: the note's name as a Moment date format, default `YYYY-MM-DD`. Slashes make folders (`YYYY/MM/YYYY-MM-DD`).
+- `folder`: where daily notes go, default the vault root.
+- `template`: a note (found like a link) whose text starts the daily note. Without one the note starts empty. As in Obsidian's Daily notes, `{{date}}` and `{{title}}` become the note's name, `{{time}}` the time as `HH:mm`, `{{date:FORMAT}}` and `{{time:FORMAT}}` the day (with the current time) in that format, optionally moved first (`{{date+1w:YYYY-MM-DD}}`; units `y q M w d h m s`), and `{{yesterday}}` and `{{tomorrow}}` those days' names.
+
+**Foam** uses `daily-note.md` from the templates folder, rendered like new-note templates (see [Foam templates](#foam-templates)), with `FOAM_TITLE` as the date (`YYYY-MM-DD`) and `FOAM_DATE_*` for that day. Its `filepath` places the note; without a template or `filepath` the note is `journal/YYYY-MM-DD.md`, and without a template it holds only a `# YYYY-MM-DD` heading. `FOAM_PREVIOUS_DAILY_NOTE` names the latest earlier daily note (looking back up to ten years) at the template's path, or is empty when there is none. `FOAM_CURRENT_DIR` is unknown, as in Foam. The old `foam.openDailyNote.*` settings are not read; current Foam ignores them too. `daily-note.js` templates are not run.
 
 ## Development
 
