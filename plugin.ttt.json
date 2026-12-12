@@ -10,6 +10,7 @@
     "commands": true,
     "keybindings": true,
     "editor.read": true,
+    "editor.write": true,
     "events.editor": true,
     "events.file": true,
     "fs.read": true,

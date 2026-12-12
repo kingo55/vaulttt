@@ -215,8 +215,8 @@ local function masked(s)
   return string.rep("\1", #s)
 end
 
--- Links on one line, each { target, subpath, markdown, start, stop } with the
--- byte span it covers. `defs` maps normalized labels to definition
+-- Links on one line, each { target, subpath, markdown, reference, start, stop }
+-- with the byte span it covers. `defs` maps normalized labels to definition
 -- destinations for reference links. Recognised, in order, each masked out of
 -- the line before the next is looked for: code spans (no links), `[[wikilinks]]`
 -- and `![[embeds]]`, inline `[text](dest)` and `![alt](dest)`, full and
@@ -225,11 +225,17 @@ end
 -- from counting twice.
 local function scan_line(line, defs)
   local links = {}
-  local function add_markdown(dest, start, stop)
+  local function add_markdown(dest, start, stop, reference)
     local target, subpath = parse_destination(dest)
     if target then
-      links[#links + 1] =
-        { target = target, subpath = subpath, markdown = true, start = start, stop = stop }
+      links[#links + 1] = {
+        target = target,
+        subpath = subpath,
+        markdown = true,
+        reference = reference,
+        start = start,
+        stop = stop,
+      }
     end
   end
 
@@ -251,7 +257,7 @@ local function scan_line(line, defs)
   for start, first, second, stop in text:gmatch("()%[([^%[%]]*)%]%[([^%[%]]*)%]()") do
     local dest = defs[normalize_label(second ~= "" and second or first)]
     if dest then
-      add_markdown(dest, start, stop)
+      add_markdown(dest, start, stop, true)
     end
   end
   text = text:gsub("%[[^%[%]]*%]%[[^%[%]]*%]", masked)
@@ -261,7 +267,7 @@ local function scan_line(line, defs)
     local after = text:sub(stop, stop)
     local dest = after ~= ":" and after ~= "\1" and defs[normalize_label(label)]
     if dest then
-      add_markdown(dest, start, stop)
+      add_markdown(dest, start, stop, true)
     end
   end
   return links
@@ -719,6 +725,389 @@ local function render(panel)
   })
 end
 
+-- Foam templates -----------------------------------------------------------
+
+-- Foam's built-in template, used when the workspace has no new-note.md.
+local NEW_NOTE_TEMPLATE = "# ${FOAM_TITLE}\n\n${FOAM_SELECTED_TEXT}"
+local DEFAULT_DATE_FORMAT = "YYYY-MM-DDTHH:mm:ssZ"
+local DAY_NAMES = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
+local MONTH_NAMES = {
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+}
+
+-- Days from 1970-01-01 to a Gregorian date (Howard Hinnant's days_from_civil).
+local function days_from_civil(year, month, day)
+  if month <= 2 then
+    year = year - 1
+  end
+  local era = math.floor(year / 400)
+  local year_of_era = year - era * 400
+  local day_of_year = math.floor((153 * ((month + 9) % 12) + 2) / 5) + day - 1
+  local day_of_era = year_of_era * 365 + math.floor(year_of_era / 4)
+    - math.floor(year_of_era / 100) + day_of_year
+  return era * 146097 + day_of_era - 719468
+end
+
+-- The local date and time, read once so every variable in a note agrees. The
+-- sandbox's os.date has no weekday number or UTC offset, so both are derived.
+local function local_time()
+  local unix = os.time()
+  local fields = {}
+  for n in os.date("%Y %m %d %H %M %S"):gmatch("%d+") do
+    fields[#fields + 1] = tonumber(n)
+  end
+  local year, month, day, hour, minute, second = unpack(fields)
+  local days = days_from_civil(year, month, day)
+  local local_seconds = days * 86400 + hour * 3600 + minute * 60 + second
+  return {
+    unix = unix,
+    year = year, month = month, day = day,
+    hour = hour, minute = minute, second = second,
+    days = days,
+    weekday = (days + 4) % 7, -- 0 is Sunday; 1970-01-01 was a Thursday
+    offset = math.floor((local_seconds - unix) / 60 + 0.5), -- minutes east of UTC
+  }
+end
+
+-- ISO 8601 week number and week-numbering year: the week of the Thursday in
+-- the same Monday-to-Sunday week.
+local function iso_week(t)
+  local thursday = t.days + 3 - (t.weekday + 6) % 7
+  local year = t.year
+  if thursday < days_from_civil(year, 1, 1) then
+    year = year - 1
+  elseif thursday >= days_from_civil(year + 1, 1, 1) then
+    year = year + 1
+  end
+  return math.floor((thursday - days_from_civil(year, 1, 1)) / 7) + 1, year
+end
+
+local function format_offset(minutes, separator)
+  local sign = minutes < 0 and "-" or "+"
+  minutes = math.abs(minutes)
+  return string.format("%s%02d%s%02d", sign, math.floor(minutes / 60), separator, minutes % 60)
+end
+
+-- dayjs format tokens FOAM_DATE_FORMAT understands, longer ones first.
+local DAYJS_TOKENS = {
+  "YYYY", "YY", "MMMM", "MMM", "MM", "M", "DD", "Do", "D", "dddd", "ddd", "dd", "d",
+  "HH", "H", "hh", "h", "mm", "m", "ss", "s", "SSS", "A", "a", "ZZ", "Z", "X", "x",
+  "WW", "W", "Q",
+}
+
+local function ordinal(n)
+  local tens, ones = n % 100, n % 10
+  local suffix = (tens >= 11 and tens <= 13) and "th"
+    or ({ "st", "nd", "rd" })[ones] or "th"
+  return n .. suffix
+end
+
+-- Formats `t` with a dayjs format string; `[text]` is copied as is.
+local function dayjs_format(format, t)
+  local hour12 = (t.hour + 11) % 12 + 1
+  local week = iso_week(t)
+  local day_name = DAY_NAMES[t.weekday + 1]
+  local values = {
+    YYYY = tostring(t.year), YY = string.format("%02d", t.year % 100),
+    MMMM = MONTH_NAMES[t.month], MMM = MONTH_NAMES[t.month]:sub(1, 3),
+    MM = string.format("%02d", t.month), M = tostring(t.month),
+    DD = string.format("%02d", t.day), Do = ordinal(t.day), D = tostring(t.day),
+    dddd = day_name, ddd = day_name:sub(1, 3), dd = day_name:sub(1, 2), d = tostring(t.weekday),
+    HH = string.format("%02d", t.hour), H = tostring(t.hour),
+    hh = string.format("%02d", hour12), h = tostring(hour12),
+    mm = string.format("%02d", t.minute), m = tostring(t.minute),
+    ss = string.format("%02d", t.second), s = tostring(t.second), SSS = "000",
+    A = t.hour < 12 and "AM" or "PM", a = t.hour < 12 and "am" or "pm",
+    ZZ = format_offset(t.offset, ""), Z = format_offset(t.offset, ":"),
+    X = tostring(t.unix), x = tostring(t.unix) .. "000",
+    WW = string.format("%02d", week), W = tostring(week),
+    Q = tostring(math.floor((t.month - 1) / 3) + 1),
+  }
+  local out, pos = {}, 1
+  while pos <= #format do
+    local literal = format:match("^%[([^%]]*)%]", pos)
+    if literal then
+      out[#out + 1] = literal
+      pos = pos + #literal + 2
+    else
+      local token = nil
+      for _, candidate in ipairs(DAYJS_TOKENS) do
+        if format:sub(pos, pos + #candidate - 1) == candidate then
+          token = candidate
+          break
+        end
+      end
+      out[#out + 1] = token and values[token] or format:sub(pos, pos)
+      pos = pos + (token and #token or 1)
+    end
+  end
+  return table.concat(out)
+end
+
+-- Renders VS Code snippet syntax, as Foam does by inserting a template as a
+-- snippet: `$name`, `${name}` and `${name:default}` through `lookup(name,
+-- default)`, which returns nil for unknown names; `${1:text}` as its text,
+-- `${1|a,b|}` as its first choice, and `$1`, `${1}` and transforms
+-- (`${name/re/fmt/}`, rendered as the plain value) without one. An unknown
+-- variable renders as its default, else its name; an empty one as its default.
+-- `\$`, `\}` and `\\` escape.
+local function render_snippet(text, lookup)
+  local pos = 1
+  local render
+
+  local function variable(name, default)
+    local value = lookup(name, default)
+    if value == nil then
+      return default or name
+    elseif value == "" and default then
+      return default
+    end
+    return value
+  end
+
+  -- `${` was just read; returns the rendered construct, or nil to read the
+  -- `$` as text.
+  local function braced()
+    local number = text:match("^%d+", pos)
+    local name = not number and text:match("^[_%a][_%w]*", pos)
+    if not (number or name) then
+      return nil
+    end
+    pos = pos + #(number or name)
+    local c = text:sub(pos, pos)
+    if c == "}" then
+      pos = pos + 1
+      return number and "" or variable(name)
+    elseif c == ":" then
+      pos = pos + 1
+      local default, closed = render(true)
+      if not closed then
+        return nil
+      end
+      pos = pos + 1
+      return number and default or variable(name, default)
+    elseif c == "|" and number then
+      local choices = text:match("^|(.-[^\\])|}", pos)
+      if not choices then
+        return nil
+      end
+      pos = pos + #choices + 3
+      return ((choices:match("^(.-[^\\]),") or choices):gsub("\\(.)", "%1"))
+    elseif c == "/" and name then
+      local close = text:find("}", pos, true)
+      if not close then
+        return nil
+      end
+      pos = close + 1
+      return variable(name)
+    end
+    return nil
+  end
+
+  -- Renders until the end of the text, or with `in_braces` until an
+  -- unescaped `}`; returns the text and whether it stopped at a `}`.
+  render = function(in_braces)
+    local out = {}
+    while pos <= #text do
+      local c = text:sub(pos, pos)
+      if c == "\\" and text:sub(pos + 1, pos + 1):match("[%$}\\]") then
+        out[#out + 1] = text:sub(pos + 1, pos + 1)
+        pos = pos + 2
+      elseif c == "}" and in_braces then
+        return table.concat(out), true
+      elseif c == "$" then
+        local start = pos
+        pos = pos + 1
+        local number = text:match("^%d+", pos)
+        local name = not number and text:match("^[_%a][_%w]*", pos)
+        local rendered = nil
+        if number or name then
+          pos = pos + #(number or name)
+          rendered = number and "" or variable(name)
+        elseif text:sub(pos, pos) == "{" then
+          pos = pos + 1
+          rendered = braced()
+        end
+        if rendered == nil then
+          pos = start + 1
+          rendered = "$"
+        end
+        out[#out + 1] = rendered
+      else
+        local stop = text:find(in_braces and "[\\%$}]" or "[\\%$]", pos + 1) or (#text + 1)
+        out[#out + 1] = text:sub(pos, stop - 1)
+        pos = stop
+      end
+    end
+    return table.concat(out), false
+  end
+
+  return (render(false))
+end
+
+-- Splits Foam's `foam_template` metadata (filepath, name, description) off a
+-- rendered template: the whole frontmatter block goes when it holds nothing
+-- else, otherwise only the `foam_template` lines. Returns the metadata and
+-- the note content.
+local function split_foam_template(text)
+  local metadata = {}
+  local first_break = text:find("\n", 1, true)
+  if not (first_break and text:sub(1, first_break):match("^%-%-%-%s*$")) then
+    return metadata, text
+  end
+  local closing, after = nil, nil
+  local pos = first_break + 1
+  while pos <= #text do
+    local line_end = text:find("\n", pos, true) or (#text + 1)
+    if text:sub(pos, line_end - 1):match("^%-%-%-%s*$") then
+      closing, after = pos, line_end + 1
+      break
+    end
+    pos = line_end + 1
+  end
+  if not closing then
+    return metadata, text
+  end
+
+  local kept, keys, found, in_foam = {}, 0, false, false
+  for line in text:sub(first_break + 1, closing - 1):gmatch("([^\n]*)\n") do
+    local key = line:match("^([%w_%-]+)%s*:")
+    if key then
+      keys = keys + 1
+      in_foam = key == "foam_template"
+      found = found or in_foam
+    end
+    local attribute, value = line:match("^%s+([%w_]+)%s*:%s*(.-)%s*$")
+    if in_foam and attribute then
+      local single = value:match("^'(.*)'$")
+      metadata[attribute] = single and single:gsub("''", "'") or value:match('^"(.*)"$') or value
+    elseif not (in_foam and key) then
+      in_foam = in_foam and line:match("^%s") ~= nil
+      kept[#kept + 1] = line
+    end
+  end
+  if not found then
+    return metadata, text
+  end
+  if keys == 1 then
+    local rest = text:sub(after)
+    -- Another frontmatter block below loses the blank lines before it.
+    if rest:match("^%s*%-%-%-") then
+      rest = rest:gsub("^%s+", "")
+    end
+    return metadata, rest
+  end
+  return metadata, "---\n" .. table.concat(kept, "\n") .. "\n" .. text:sub(closing)
+end
+
+-- Template variables for a note titled `title`, created from `source_rel`
+-- at `rel` (nil while the template's own filepath is worked out): Foam's,
+-- and VS Code's that make sense outside an editor. Selection, clipboard and
+-- current-line variables are empty.
+local function template_lookup(v, title, source_rel, rel, t)
+  local source_dir = dirname(source_rel)
+  local week, week_year = iso_week(t)
+  local day_name = DAY_NAMES[t.weekday + 1]
+  local month_name = MONTH_NAMES[t.month]
+  local values = {
+    FOAM_TITLE = title,
+    FOAM_TITLE_SAFE = (title:gsub("[/\\#%%&{}<>?*$!'\":@+`|=]", "-")),
+    FOAM_SLUG = heading_slug(title),
+    FOAM_SELECTED_TEXT = "",
+    FOAM_CURRENT_DIR = source_dir and (v.root .. "/" .. source_dir) or v.root,
+    FOAM_DATE_DAY_ISO = tostring((t.weekday + 6) % 7 + 1),
+    FOAM_DATE_WEEK = string.format("%02d", week),
+    FOAM_DATE_WEEK_YEAR = tostring(week_year),
+    CURRENT_TIMEZONE_OFFSET = format_offset(t.offset, ":"),
+    RANDOM = string.format("%06d", tonumber(crypto.random_bytes(3), 16) % 1000000),
+    RANDOM_HEX = crypto.random_bytes(3),
+    UUID = crypto.uuid(),
+    WORKSPACE_NAME = v.name,
+    WORKSPACE_FOLDER = v.root,
+    TM_SELECTED_TEXT = "",
+    TM_CURRENT_LINE = "",
+    TM_CURRENT_WORD = "",
+    TM_LINE_INDEX = "0",
+    TM_LINE_NUMBER = "1",
+    CLIPBOARD = "",
+  }
+  for _, prefix in ipairs({ "FOAM_DATE_", "CURRENT_" }) do
+    values[prefix .. "YEAR"] = tostring(t.year)
+    values[prefix .. "YEAR_SHORT"] = string.format("%02d", t.year % 100)
+    values[prefix .. "MONTH"] = string.format("%02d", t.month)
+    values[prefix .. "MONTH_NAME"] = month_name
+    values[prefix .. "MONTH_NAME_SHORT"] = month_name:sub(1, 3)
+    values[prefix .. "DATE"] = string.format("%02d", t.day)
+    values[prefix .. "DAY_NAME"] = day_name
+    values[prefix .. "DAY_NAME_SHORT"] = day_name:sub(1, 3)
+    values[prefix .. "HOUR"] = string.format("%02d", t.hour)
+    values[prefix .. "MINUTE"] = string.format("%02d", t.minute)
+    values[prefix .. "SECOND"] = string.format("%02d", t.second)
+    values[prefix .. "SECONDS_UNIX"] = tostring(t.unix)
+  end
+  if rel then
+    values.TM_FILENAME = basename(rel)
+    values.TM_FILENAME_BASE = basename(rel):gsub("%.[^.]*$", "")
+    values.TM_DIRECTORY = v.root .. (dirname(rel) and ("/" .. dirname(rel)) or "")
+    values.TM_FILEPATH = v.root .. "/" .. rel
+    values.RELATIVE_FILEPATH = rel
+  end
+  return function(name, default)
+    if name == "FOAM_DATE_FORMAT" then
+      return dayjs_format(default or DEFAULT_DATE_FORMAT, t)
+    end
+    return values[name]
+  end
+end
+
+-- Foam's templates folder: `foam.templates.folder` from .vscode/settings.json,
+-- else .foam/templates, from the vault root.
+local function foam_templates_dir(v)
+  local settings = fs.read(v.root .. "/.vscode/settings.json")
+  local folder = settings and settings:match('"foam%.templates%.folder"%s*:%s*"([^"]*)"')
+  return v.root .. "/" .. (folder and clean_path(folder) or ".foam/templates")
+end
+
+-- Vault-relative path for a template `filepath`. As in Foam, `<>?*"|` become
+-- `-`, and an absolute path is kept when inside the vault and otherwise read
+-- from the vault root, like a relative one. Nil when it leaves the vault.
+local function template_path(v, filepath)
+  local path = normalize((filepath:gsub('[<>?*"|]', "-")))
+  path = clean_path(relative(v, path) or path)
+  if path == "" then
+    return nil
+  end
+  return path
+end
+
+-- The note Foam creates for an unresolved `link`: { rel, content, warning },
+-- or nil and a message. The workspace's new-note.md template, else Foam's
+-- built-in one, gives the content; the template's `filepath`, else
+-- `fallback_rel`, the path. The title is the link target without `.md`.
+local function foam_note(v, link, source_rel, fallback_rel)
+  local title = link.target:gsub("%.[mM][dD]$", "")
+  local t = local_time()
+  local dir = foam_templates_dir(v)
+  local warning = fs.exists(dir .. "/new-note.js")
+    and "new-note.js templates are not supported" or nil
+  local template = fs.read(dir .. "/new-note.md")
+  if not template then
+    local lookup = template_lookup(v, title, source_rel, fallback_rel, t)
+    return { rel = fallback_rel, content = render_snippet(NEW_NOTE_TEMPLATE, lookup), warning = warning }
+  end
+  local rel = fallback_rel
+  local metadata = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, nil, t)))
+  if metadata.filepath and metadata.filepath ~= "" then
+    rel = template_path(v, metadata.filepath)
+    if not rel then
+      return nil, "the template's filepath " .. metadata.filepath .. " is outside the vault"
+    end
+  end
+  local _, content = split_foam_template(render_snippet(template, template_lookup(v, title, source_rel, rel, t)))
+  return { rel = rel, content = content, warning = warning }
+end
+
 -- Commands -----------------------------------------------------------------
 
 -- Folder for a note created from `source_rel`: Obsidian's "Default location
@@ -769,21 +1158,123 @@ local function new_note_path(v, link, source_rel)
   return path
 end
 
--- Creates the note at vault-relative `rel` and indexes it. A file already
--- there (one the index skips, say) is left as it is. Foam notes start with the
--- title heading of Foam's default template; Obsidian notes start empty.
-local function create_note(v, rel)
-  local path = v.root .. "/" .. rel
+-- The note following the unresolved `link` from `source_rel` creates:
+-- { rel, content, warning }, or nil and a message. Foam notes come from Foam's
+-- templates; Obsidian notes start empty.
+local function planned_note(v, link, source_rel)
+  local fallback = new_note_path(v, link, source_rel)
+  if not fallback then
+    return nil, "no file named " .. link.target
+  end
+  if v.kind == "foam" then
+    return foam_note(v, link, source_rel, fallback)
+  end
+  return { rel = fallback, content = "" }
+end
+
+-- Creates `note` (see planned_note) and indexes it. A file already there (one
+-- the index skips, say) is left as it is.
+local function create_note(v, note)
+  local path = v.root .. "/" .. note.rel
   if not fs.exists(path) then
-    local content = v.kind == "foam" and ("# " .. basename(rel):sub(1, -4) .. "\n\n") or ""
-    local ok, err = fs.write(path, content)
+    local ok, err = fs.write(path, note.content)
     if not ok then
-      ttt.notify("VaulTTT: cannot create " .. rel .. ": " .. tostring(err), "error")
+      ttt.notify("VaulTTT: cannot create " .. note.rel .. ": " .. tostring(err), "error")
       return false
     end
-    ttt.notify("VaulTTT: created " .. rel)
+    if note.warning then
+      ttt.notify("VaulTTT: created " .. note.rel .. "; " .. note.warning, "warn")
+    else
+      ttt.notify("VaulTTT: created " .. note.rel)
+    end
   end
   reindex_path(path)
+  return true
+end
+
+-- Foam's identifier for `rel`: the fewest trailing path segments, without
+-- `.md`, that no other file ends with.
+local function identifier(v, rel)
+  local name = rel:gsub("%.[mM][dD]$", "")
+  local segments = {}
+  for segment in name:gmatch("[^/]+") do
+    segments[#segments + 1] = segment
+  end
+  local others = v.by_name[basename(link_key(rel))] or {}
+  for count = 1, #segments do
+    local candidate = table.concat(segments, "/", #segments - count + 1)
+    local key = candidate:lower()
+    local suffix = "/" .. key
+    local shared = false
+    for _, other in ipairs(others) do
+      local other_key = link_key(other)
+      if other ~= rel and (other_key == key or other_key:sub(-#suffix) == suffix) then
+        shared = true
+        break
+      end
+    end
+    if not shared then
+      return candidate
+    end
+  end
+  return name
+end
+
+-- Path from folder `from_dir` to vault-relative `to`, for a Markdown link.
+local function relative_path(from_dir, to)
+  local from, dest = {}, {}
+  for segment in from_dir:gmatch("[^/]+") do
+    from[#from + 1] = segment
+  end
+  for segment in to:gmatch("[^/]+") do
+    dest[#dest + 1] = segment
+  end
+  local common = 0
+  while common < #from and common < #dest - 1 and from[common + 1] == dest[common + 1] do
+    common = common + 1
+  end
+  local parts = {}
+  for _ = common + 1, #from do
+    parts[#parts + 1] = ".."
+  end
+  for i = common + 1, #dest do
+    parts[#parts + 1] = dest[i]
+  end
+  return table.concat(parts, "/")
+end
+
+-- Points `link`, the link under the cursor, at the note created at `rel`, as
+-- Foam does when a template's filepath puts a placeholder's note elsewhere:
+-- a wikilink gets the note's identifier, an inline Markdown link the path
+-- from the linking note. Reference links, defined on another line, are left
+-- as they are; returns false for them.
+local function retarget_link(v, link, source_rel, rel)
+  local line = editor.current_line()
+  local raw = line:sub(link.start, link.stop - 1)
+  local updated
+  if not link.markdown then
+    local inner = raw:sub(3, -3)
+    updated = "[[" .. identifier(v, rel) .. inner:sub(#inner:match("^[^#|]*") + 1) .. "]]"
+  elseif link.reference then
+    return false
+  else
+    local head, dest = raw:match("^(.*%]%()(.*)%)$")
+    local path = relative_path(dirname(source_rel) or "", rel)
+    if dest:match("^%s*<") then
+      dest = dest:gsub("^(%s*<)[^>#]*", function(open)
+        return open .. path
+      end, 1)
+    else
+      local encoded = path:gsub("%%", "%%25"):gsub(" ", "%%20")
+      dest = dest:gsub("^(%s*)[^%s#]*", function(space)
+        return space .. encoded
+      end, 1)
+    end
+    updated = head .. dest .. ")"
+  end
+  local number = editor.cursor().line
+  editor.replace(number, editor.byte_to_col(line, link.start), number,
+    editor.byte_to_col(line, link.stop), updated)
   return true
 end
 
@@ -813,13 +1304,19 @@ local function follow_link()
   end
   local dest = link.target == "" and source or resolve_link(v, link, source)
   if not dest then
-    dest = new_note_path(v, link, source)
-    if not dest then
-      ttt.notify("VaulTTT: no file named " .. link.target, "warn")
+    local note, problem = planned_note(v, link, source)
+    if not note then
+      ttt.notify("VaulTTT: " .. problem, "warn")
       return
     end
-    if not create_note(v, dest) then
+    if not create_note(v, note) then
       return
+    end
+    dest = note.rel
+    -- A note the index skips (hidden) cannot be linked to by any name.
+    local reachable = v.files[dest] ~= nil
+    if reachable and resolve_link(v, link, source) ~= dest and not retarget_link(v, link, source, dest) then
+      ttt.notify("VaulTTT: created " .. dest .. "; update the reference definition to link to it", "warn")
     end
   end
   -- Unindexed when hidden, or created while a walk is still running.

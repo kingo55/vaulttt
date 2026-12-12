@@ -66,7 +66,17 @@ Following a link to a note that doesn't exist creates it, then opens it. The not
 - `[[Folder/Name]]` and `[[/Folder/Name]]`: that path from the vault root.
 - `[[./Name]]`, `[[../Name]]`, and Markdown links in Foam workspaces: relative to the linking note.
 
-Obsidian notes start empty; Foam notes start with `# Name`, like Foam's default template. Foam's `.foam/templates/new-note.md` is not applied. A file that already exists at that path is opened, never overwritten. Links to attachments (`.png`, `.pdf`, …) are not created; they show a warning.
+Obsidian notes start empty. A file that already exists at that path is opened, never overwritten. Links to attachments (`.png`, `.pdf`, …) are not created; they show a warning.
+
+#### Foam templates
+
+In Foam workspaces the new note comes from `new-note.md` in Foam's templates folder (`foam.templates.folder` in `.vscode/settings.json`, default `.foam/templates`), or from Foam's built-in `# ${FOAM_TITLE}` template when there is none. The title is the link target without `.md`.
+
+- **Foam variables:** `FOAM_TITLE`, `FOAM_TITLE_SAFE`, `FOAM_SLUG`, `FOAM_CURRENT_DIR`, `FOAM_DATE_*` and `FOAM_DATE_FORMAT` (dayjs tokens such as `${FOAM_DATE_FORMAT:YYYY-MM-DD}`). `FOAM_SELECTED_TEXT` is empty.
+- **VS Code snippet syntax**, which Foam leaves to VS Code: `CURRENT_*` dates, `RANDOM`, `RANDOM_HEX`, `UUID`, `TM_FILENAME`, `TM_FILENAME_BASE`, `TM_DIRECTORY`, `TM_FILEPATH`, `RELATIVE_FILEPATH`, `WORKSPACE_NAME` and `WORKSPACE_FOLDER`. Selection, clipboard and current-line variables are empty. Tab stops become their placeholder text (`${1:text}`) or the first choice (`${1|a,b|}`); `$1` and `$0` disappear. Unknown variables become their default, else their name, as in VS Code. Month and day names are English.
+- **`foam_template` frontmatter:** `filepath` picks where the note goes (from the vault root unless it is an absolute path inside the vault) and is removed from the note with the rest of the `foam_template` block.
+- **Links are retargeted** when the note lands where the link can't find it (a `filepath` such as `inbox/${FOAM_SLUG}.md`), as Foam does: a wikilink gets the note's shortest unique name, keeping its `#section` and `|alias`; an inline Markdown link gets the path from the linking note. The linking note is left unsaved. Reference links are not changed; a warning says so.
+- JavaScript templates (`new-note.js`) are not run; a warning says so.
 
 ## Development
 
@@ -99,6 +109,7 @@ tests/run.sh
 | `panel.sidebar` | Vault panel |
 | `commands`, `keybindings` | Palette commands, `Ctrl+K G` / `Ctrl+K V`, status bar item |
 | `editor.read` | Link under the cursor |
+| `editor.write` | Retargeting a link at the note a Foam template created |
 | `events.editor`, `events.file` | Active note changes, reindex on save |
 | `fs.read` | Reading the vault (workspace folders only) |
 | `fs.write` | Creating notes from unresolved links (workspace folders only) |

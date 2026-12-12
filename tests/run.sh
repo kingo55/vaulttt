@@ -165,6 +165,68 @@ run "$fc" notes/new.md "wait-for \"7 notes\"; $(follow_line 2) wait-for \"create
 expect_file "Foam wikilink creates its note at the root" "$fc/Fresh Idea.md" "# Fresh Idea"
 expect_json "Foam new note opens" "$dump" '.tabs[.active_tab].path' "$fc/Fresh Idea.md"
 
+# Foam's new-note.md template: variables, snippet syntax, `filepath`, and
+# links retargeted at notes the template moved.
+ft="$work/foam-template"
+cp -r "$here/fixtures/foam" "$ft"
+mkdir -p "$ft/.foam/templates"
+printf '# New\n[[Fresh Idea|the idea]] then [x](Other%%20Thing.md)\n[[Plain One]]\n[[Mixed One]]\n' > "$ft/notes/new.md"
+cat > "$ft/.foam/templates/new-note.md" <<'EOF'
+---
+foam_template:
+  name: Inbox note
+  filepath: 'inbox/${FOAM_SLUG}.md'
+---
+# ${FOAM_TITLE}
+
+Created ${FOAM_DATE_YEAR}-${FOAM_DATE_MONTH}-${FOAM_DATE_DATE} (${FOAM_DATE_FORMAT:YYYY-MM-DD}) as $TM_FILENAME_BASE in $WORKSPACE_NAME.
+Safe: $FOAM_TITLE_SAFE. Mood: ${1:great}. Pick: ${2|one,two|}. Unknown: $NOT_A_VAR, ${ALSO_UNKNOWN:fallback}. Price: \$5$0
+Week: ${FOAM_DATE_WEEK_YEAR}-W${FOAM_DATE_WEEK}-${FOAM_DATE_DAY_ISO} $CURRENT_TIMEZONE_OFFSET ${FOAM_DATE_FORMAT:dddd MMMM ZZ [at] YY}
+EOF
+today=$(date +%Y-%m-%d)
+week=$(LC_ALL=C date '+%G-W%V-%u %:z %A %B %z at %y')
+run "$ft" notes/new.md "wait-for \"6 notes\"; $(follow_line 2) wait-for \"created inbox/fresh-idea.md\"; exec \"Save All\"; wait 200; debug $dump"
+expect_file "template variables, snippet syntax and filepath" "$ft/inbox/fresh-idea.md" "# Fresh Idea
+
+Created $today ($today) as fresh-idea in foam-template.
+Safe: Fresh Idea. Mood: great. Pick: one. Unknown: NOT_A_VAR, fallback. Price: \$5
+Week: $week"
+expect_json "note from the template opens" "$dump" '.tabs[.active_tab].path' "$ft/inbox/fresh-idea.md"
+expect_file "wikilink retargeted at the template's note, alias kept" "$ft/notes/new.md" "# New
+[[fresh-idea|the idea]] then [x](Other%20Thing.md)
+[[Plain One]]
+[[Mixed One]]"
+
+run "$ft" notes/new.md "wait-for \"7 notes\"; key down; key end; key left; key left; key ctrl+k g; wait-for \"created inbox/other-thing.md\"; exec \"Save All\"; wait 200"
+expect_file "Markdown link retargeted with a relative path" "$ft/notes/new.md" "# New
+[[fresh-idea|the idea]] then [x](../inbox/other-thing.md)
+[[Plain One]]
+[[Mixed One]]"
+
+# Without `filepath` the note goes where the link points; new-note.js is not run.
+printf 'Plain ${FOAM_TITLE}\n' > "$ft/.foam/templates/new-note.md"
+: > "$ft/.foam/templates/new-note.js"
+run "$ft" notes/new.md "wait-for \"8 notes\"; $(follow_line 3) wait-for \"new-note.js templates are not supported\"; debug $dump"
+expect_file "template without filepath uses the link's path" "$ft/Plain One.md" "Plain Plain One"
+expect_json "a link that resolves is left as it is" "$dump" '[.tabs[] | select(.path | endswith("notes/new.md")) | .modified][0]' "false"
+rm "$ft/.foam/templates/new-note.js"
+
+cat > "$ft/.foam/templates/new-note.md" <<'EOF'
+---
+type: idea
+foam_template:
+  filepath: "ideas/$FOAM_TITLE.md"
+tags: [new]
+---
+Body
+EOF
+run "$ft" notes/new.md "wait-for \"9 notes\"; $(follow_line 4) wait-for \"created ideas/Mixed One.md\""
+expect_file "other frontmatter keys stay, foam_template goes" "$ft/ideas/Mixed One.md" "---
+type: idea
+tags: [new]
+---
+Body"
+
 # Follow [[projects]]: Foam opens the folder's index.md.
 run "$f" inbox.md "wait-for \"5 notes\"; key down; key right; key right; key right; key right; key right; key right; key right; key ctrl+k g; wait 200; debug $dump"
 expect_json "folder link opens index.md" "$dump" '.tabs[.active_tab].path' "$f/projects/index.md"
