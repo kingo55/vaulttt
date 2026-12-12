@@ -2,6 +2,16 @@
 
 Obsidian vault and Foam workspace support for [TTT Editor](https://tttedit.dev).
 
+## Install
+
+In TTT, run **Plugins: Install from URL** and enter `https://github.com/kingo55/vaulttt`. Or clone it yourself:
+
+```sh
+git clone https://github.com/kingo55/vaulttt ~/.config/ttt/plugins/vaulttt
+```
+
+The folder must be named `vaulttt`, matching the manifest `name`. TTT asks you to approve the plugin's [permissions](#permissions) on first load. **Plugins: Update** pulls new versions.
+
 ## Features
 
 - **Vault detection:** the vault is the nearest folder above the active file that contains a root marker (see below). Dot-folders (`.obsidian`, `.foam`, `.git`) are skipped while indexing, as in Obsidian and Foam.
@@ -92,3 +102,7 @@ tests/run.sh
 | `events.editor`, `events.file` | Active note changes, reindex on save |
 | `fs.read` | Reading the vault (workspace folders only) |
 | `fs.write` | Creating notes from unresolved links (workspace folders only) |
+
+## License
+
+[MIT](LICENSE)
