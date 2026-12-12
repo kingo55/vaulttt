@@ -1,0 +1,83 @@
+# VaulTTT
+
+Obsidian vault and Foam workspace support for [TTT Editor](https://tttedit.dev).
+
+## Features
+
+- **Vault detection:** the vault is the nearest folder above the active file that contains a root marker (see below). Dot-folders (`.obsidian`, `.foam`, `.git`) are skipped while indexing, as in Obsidian and Foam.
+- **Vault panel** (sidebar tab "Vault", `Ctrl+K V`):
+  - Backlinks to the active note, with line numbers.
+  - Unresolved links across the vault, grouped by target.
+  - Enter or click opens the linking line.
+- **Follow link** (`Ctrl+K G`): opens the wikilink or Markdown link under the cursor and jumps to the `#heading` or `#^block-id` it names.
+- **Status bar:** shows the vault kind, name and note count. Click it to show the panel.
+- **Reindexing:** saving a note reindexes it. Run **VaulTTT: Reindex Vault** after you create, rename or delete files outside TTT.
+
+### Links
+
+- Wikilinks and embeds: `[[note]]`, `![[note]]`.
+- Inline Markdown links and images: `[text](note.md)`, `![alt](pic.png)`, `[text](<Note name.md>)`. Destinations are percent-decoded (`My%20Note.md`); URLs with a scheme (`https:`, `mailto:`) are skipped.
+- Reference links: `[text][label]`, `[label][]` and `[label]`, using a `[label]: dest` definition in the same note. Definition lines are not links themselves, and labels inside `[[wikilinks]]` are not references, so Foam's generated definitions add no backlinks.
+
+Links in frontmatter count; links in fenced code blocks and inline code spans don't. A link to an attachment (such as `![[diagram.png]]`) resolves when the file exists.
+
+### Root markers
+
+Checked in each folder from the active file upwards; in a folder with several, the first in this list sets the kind.
+
+| Marker | Kind |
+|---|---|
+| `.obsidian/` | Obsidian |
+| `.foam/` | Foam |
+| `.vscode/settings.json` containing a `"foam.` setting | Foam |
+| `.vscode/extensions.json` recommending `foam.foam-vscode` | Foam |
+| `.moxide.toml`, `.marksman.toml` | Markdown (Obsidian rules) |
+
+Foam doesn't require any of these: a plain folder of notes is a valid Foam workspace. If yours isn't detected, create an empty `.foam/` folder at its root.
+
+In Foam workspaces, folders that Foam's default `foam.files.exclude` skips (`node_modules`, `_site`, `_layouts`, `venv`, `dist`, `build`, …) are not indexed. Custom `foam.files.include`/`foam.files.exclude` settings are not read.
+
+### Link resolution
+
+- `[[Name]]` matches files named `Name` (case-insensitive, with or without `.md`).
+- `[[Folder/Name]]` matches a path ending in `Folder/Name`.
+- `[[/Folder/Name]]` is a path from the vault root; `[[./Name]]` and `[[../Name]]` are relative to the linking note.
+- When several files match, Foam workspaces take the first path alphabetically, as Foam does. Other vaults take the file in the linking note's folder, then the shortest path, then the first alphabetically.
+- In Foam workspaces a link to a folder with no note of the same name opens the folder's `index.md`, else its `README.md`.
+- `#^block-id` targets an anchor at the end of a line, or alone on the line after a list, quote, table or code block.
+- Markdown links in Foam workspaces are paths, as in Foam: relative to the linking note, or to the vault root with a leading `/`, so `[todo](todo.md)` only finds a `todo.md` beside the note. In other vaults they resolve like wikilinks, as Obsidian's shortest-path links need.
+- A Markdown link's `#fragment` matches a heading by its text (Obsidian, `#Next%20Steps`) or by its slug (Foam, `#next-steps`).
+
+## Development
+
+TTT loads plugins from `~/.config/ttt/plugins/<name>/`, and the folder name must equal the manifest `name`. To develop in place:
+
+```sh
+ln -s "$PWD" ~/.config/ttt/plugins/vaulttt
+```
+
+Then use **Plugins: Reload** after edits. To run it once without installing:
+
+```sh
+ttt --plugin ./init.lua /path/to/vault
+```
+
+TTT's Lua sandbox only lets `require` load `ttt.*` modules, so the plugin is a single `init.lua`.
+
+## Tests
+
+`tests/run.sh` drives ttt headlessly (`--plugin`/`--exec`) against a copy of `tests/fixtures/vault`, with an isolated `TTT_CONFIG_DIR`. It needs `ttt` and `jq` on `PATH`.
+
+```sh
+tests/run.sh
+```
+
+## Permissions
+
+| Permission | Used for |
+|---|---|
+| `panel.sidebar` | Vault panel |
+| `commands`, `keybindings` | Palette commands, `Ctrl+K G` / `Ctrl+K V`, status bar item |
+| `editor.read` | Link under the cursor |
+| `events.editor`, `events.file` | Active note changes, reindex on save |
+| `fs.read` | Reading the vault (workspace folders only) |

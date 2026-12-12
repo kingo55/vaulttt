@@ -1,0 +1,4 @@
+{
+  // Foam's template enables reference definitions like the ones in inbox.md.
+  "foam.edit.linkReferenceDefinitions": "withExtensions"
+}

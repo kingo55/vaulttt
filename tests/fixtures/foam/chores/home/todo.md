@@ -1,0 +1,2 @@
+# Home todo
+See [[../../inbox]].

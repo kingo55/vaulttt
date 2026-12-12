@@ -1,0 +1,17 @@
+{
+  "name": "vaulttt",
+  "displayName": "VaulTTT",
+  "description": "Work with Obsidian vaults and Foam workspaces: backlinks, unresolved links and link navigation",
+  "version": "0.1.0",
+  "entry": "init.lua",
+  "api": 1,
+  "permissions": {
+    "panel.sidebar": true,
+    "commands": true,
+    "keybindings": true,
+    "editor.read": true,
+    "events.editor": true,
+    "events.file": true,
+    "fs.read": true
+  }
+}
