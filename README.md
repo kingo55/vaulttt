@@ -106,6 +106,28 @@ The daily-note commands open the note for that day and create it if it doesn't e
 
 **Foam** uses `daily-note.md` from the templates folder, rendered like new-note templates (see [Foam templates](#foam-templates)), with `FOAM_TITLE` as the date (`YYYY-MM-DD`) and `FOAM_DATE_*` for that day. Its `filepath` places the note; without a template or `filepath` the note is `journal/YYYY-MM-DD.md`, and without a template it holds only a `# YYYY-MM-DD` heading. `FOAM_PREVIOUS_DAILY_NOTE` names the latest earlier daily note (looking back up to ten years) at the template's path, or is empty when there is none. `FOAM_CURRENT_DIR` is unknown, as in Foam. The old `foam.openDailyNote.*` settings are not read; current Foam ignores them too. `daily-note.js` templates are not run.
 
+## Autocomplete with markdown-oxide
+
+TTT plugins can't provide completions, so pair VaulTTT with the [markdown-oxide](https://oxide.md) language server for `[[` completion (notes, headings, `[[today]]`-style daily notes), hover previews, go to definition (F12) and references (Ctrl+L R). Add it to `lsp.servers` in TTT's `settings.json`:
+
+```json
+"markdown": {
+  "command": ["markdown-oxide"],
+  "languages": { ".md": "markdown" },
+  "rootMarkers": [".obsidian", ".foam", ".moxide.toml", ".git"]
+}
+```
+
+For a Foam workspace, tell markdown-oxide where Foam's daily notes go and which folders Foam skips, in `~/.config/moxide/settings.toml` or a `.moxide.toml` at the workspace root:
+
+```toml
+daily_notes_folder = "journal"  # the folder in your daily-note template's filepath
+dailynote = "%Y-%m-%d"
+excluded_folders = ["node_modules", "venv", "_layouts", "_site"]
+```
+
+TTT doesn't yet apply language-server edits that create, rename or delete files, so markdown-oxide's "Create File" code action and file renames (F2 on a link) do nothing in TTT. Follow Link (`Ctrl+K G`) creates missing notes instead.
+
 ## Development
 
 TTT loads plugins from `~/.config/ttt/plugins/<name>/`, and the folder name must equal the manifest `name`. To develop in place:
