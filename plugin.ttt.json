@@ -12,6 +12,7 @@
     "editor.read": true,
     "events.editor": true,
     "events.file": true,
-    "fs.read": true
+    "fs.read": true,
+    "fs.write": true
   }
 }

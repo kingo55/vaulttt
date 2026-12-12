@@ -34,6 +34,10 @@ repeat_key() { # KEY COUNT: "key KEY; " COUNT times, for --exec scripts
   for ((i = 0; i < $2; i++)); do printf 'key %s; ' "$1"; done
 }
 
+expect_file() { # NAME PATH CONTENT: PATH exists and holds CONTENT (trailing newlines ignored)
+  if [[ -f "$2" && "$(cat "$2")" == "$3" ]]; then pass "$1"; else fail "$1: $2 missing or not '$3'"; fi
+}
+
 expect_json() { # NAME FILE JQ_FILTER EXPECTED
   local got
   got=$(jq -r "$3" "$2")
@@ -84,9 +88,37 @@ expect_json "follow heading link jumps to the heading" "$dump" '.cursor.line' "2
 run "$v" Home.md "wait-for \"6 notes\"; key down; key right; key right; key right; key right; key right; key ctrl+k g; wait 200; debug $dump"
 expect_json "follow path link with alias" "$dump" '.tabs[.active_tab].path' "$v/Projects/Alpha.md"
 
-# Follow an unresolved link: warns, stays on the note.
-run "$v" Home.md "wait-for \"6 notes\"; key down; key down; key end; key left; key left; key ctrl+k g; wait 200; screenshot $shot"
-expect_screen "unresolved follow warns" "$shot" "no note named Missing Note"
+# Follow a link to a missing attachment: warns, creates nothing.
+run "$v" Links.md "wait-for \"6 notes\"; $(repeat_key down 5) key end; key left; key left; key ctrl+k g; wait 200; screenshot $shot"
+expect_screen "missing attachment warns" "$shot" "no file named missing.png"
+if [[ -e "$v/missing.png" || -e "$v/missing.png.md" ]]; then fail "missing attachment creates no file"; else pass "missing attachment creates no file"; fi
+
+# Following an unresolved link creates the note where the link will find it.
+c="$work/create"
+cp -r "$here/fixtures/vault" "$c"
+mkdir -p "$c/.trash"
+printf 'keep me\n' > "$c/.trash/Old.md"
+printf '# Ideas\n[[Fresh Idea]]\n[[Notes/Deep Idea]]\n[[/.trash/Old]]\n[[Second Idea]]\n[[Third Idea]]\n' > "$c/Projects/Ideas.md"
+# follow_line LINE: --exec keys that follow the link at the start of LINE.
+follow_line() { printf '%s key right; key right; key ctrl+k g;' "$(repeat_key down $(($1 - 1)))"; }
+
+run "$c" Projects/Ideas.md "wait-for \"7 notes\"; $(follow_line 5) wait-for \"created Second Idea.md\"; debug $dump"
+expect_json "new note opens" "$dump" '.tabs[.active_tab].path' "$c/Second Idea.md"
+expect_file "Obsidian's default location is the vault root; notes start empty" "$c/Second Idea.md" ""
+
+printf '{"newFileLocation": "folder", "newFileFolderPath": "Inbox/"}\n' > "$c/.obsidian/app.json"
+run "$c" Projects/Ideas.md "wait-for \"8 notes\"; $(follow_line 2) wait-for \"created Inbox/Fresh Idea.md\"; key ctrl+k v; wait 200; screenshot $shot"
+expect_file "newFileLocation folder" "$c/Inbox/Fresh Idea.md" ""
+reject_screen "created note is no longer unresolved" "$shot" "Fresh Idea 1"
+run "$c" Projects/Ideas.md "wait-for \"9 notes\"; $(follow_line 3) wait-for \"created Notes/Deep Idea.md\"; debug $dump"
+expect_file "[[Folder/Name]] is created from the vault root" "$c/Notes/Deep Idea.md" ""
+run "$c" Projects/Ideas.md "wait-for \"10 notes\"; $(follow_line 4) wait 200; debug $dump"
+expect_json "an existing unindexed file opens" "$dump" '.tabs[.active_tab].path' "$c/.trash/Old.md"
+expect_file "an existing unindexed file is not overwritten" "$c/.trash/Old.md" "keep me"
+
+printf '{"newFileLocation": "current"}\n' > "$c/.obsidian/app.json"
+run "$c" Projects/Ideas.md "wait-for \"10 notes\"; $(follow_line 6) wait-for \"created Projects/Third Idea.md\"; debug $dump"
+expect_file "newFileLocation current" "$c/Projects/Third Idea.md" ""
 
 # Saving a note reindexes it.
 run "$v" Beta.md "wait-for \"6 notes\"; type \"[[Brand New]] \"; key ctrl+s; key ctrl+k v; wait-for \"Brand New 1\"; screenshot $shot"
@@ -120,6 +152,18 @@ expect_screen "Markdown link to a folder opens its index.md" "$shot" "notes/link
 run "$f" notes/links.md "wait-for \"5 notes\"; key down; $(repeat_key right 12) key ctrl+k g; wait 200; debug $dump"
 expect_json "follow relative Markdown link" "$dump" '.tabs[.active_tab].path' "$f/work/todo.md"
 expect_json "slug fragment finds the heading" "$dump" '.cursor.line' "2"
+
+# Foam creates placeholders with its default template's heading; Markdown
+# links get their note beside the linking note.
+fc="$work/foam-create"
+cp -r "$here/fixtures/foam" "$fc"
+printf '# New\n[[Fresh Idea]]\n' > "$fc/notes/new.md"
+run "$fc" notes/links.md "wait-for \"6 notes\"; $(repeat_key down 3) key end; key left; key left; key ctrl+k g; wait-for \"created notes/todo.md\"; key ctrl+k v; wait 200; screenshot $shot"
+expect_file "Foam Markdown link creates its note beside the linking note" "$fc/notes/todo.md" "# todo"
+reject_screen "created Markdown target is no longer unresolved" "$shot" "todo.md 1"
+run "$fc" notes/new.md "wait-for \"7 notes\"; $(follow_line 2) wait-for \"created Fresh Idea.md\"; debug $dump"
+expect_file "Foam wikilink creates its note at the root" "$fc/Fresh Idea.md" "# Fresh Idea"
+expect_json "Foam new note opens" "$dump" '.tabs[.active_tab].path' "$fc/Fresh Idea.md"
 
 # Follow [[projects]]: Foam opens the folder's index.md.
 run "$f" inbox.md "wait-for \"5 notes\"; key down; key right; key right; key right; key right; key right; key right; key right; key ctrl+k g; wait 200; debug $dump"

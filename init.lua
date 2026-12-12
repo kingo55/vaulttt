@@ -9,6 +9,7 @@
 
 local ttt = require("ttt")
 local fs = require("ttt.fs")
+local json = require("ttt.json")
 local editor = require("ttt.editor")
 local events = require("ttt.events")
 
@@ -46,6 +47,15 @@ local FOAM_EXCLUDED_DIRS = {
   ["build"] = true,
   ["__pycache__"] = true,
 }
+
+-- Extensions of linkable files that are not notes: Obsidian's accepted formats
+-- and Foam's default attachments. Following an unresolved link to one warns
+-- instead of creating a note.
+local ATTACHMENT_EXTENSIONS = {}
+for ext in ([[avif bmp gif jpeg jpg png svg webp flac m4a mp3 ogg wav webm 3gp mkv mov
+    mp4 ogv avi pdf canvas base rtf txt doc docx pages xls xlsx numbers ppt pptm pptx]]):gmatch("%S+") do
+  ATTACHMENT_EXTENSIONS[ext] = true
+end
 
 local state = {
   vault = nil,      -- the indexed vault shown in the panel
@@ -427,19 +437,23 @@ local function resolve(v, target, source_rel)
     or resolve_file(v, folder .. "/README", source_rel)
 end
 
--- Vault-relative path a link from scan_line in `source_rel` points to, or nil.
--- Foam reads a Markdown link's destination as a path from the linking note's
--- folder (from the root with a leading `/`); Obsidian resolves it like a
--- wikilink.
-local function resolve_link(v, link, source_rel)
+-- Target of a link from scan_line as resolve reads it. Foam reads a Markdown
+-- link's destination as a path from the linking note's folder (from the root
+-- with a leading `/`); Obsidian reads it like a wikilink.
+local function link_target(v, link)
   local target = link.target
   if link.markdown and v.kind == "foam" then
     local first = target:sub(1, 1)
     if first ~= "/" and first ~= "." then
-      target = "./" .. target
+      return "./" .. target
     end
   end
-  return resolve(v, target, source_rel)
+  return target
+end
+
+-- Vault-relative path a link from scan_line in `source_rel` points to, or nil.
+local function resolve_link(v, link, source_rel)
+  return resolve(v, link_target(v, link), source_rel)
 end
 
 local function by_location(a, b)
@@ -595,7 +609,8 @@ local function on_active(value)
   refresh()
 end
 
-local function on_save(value)
+-- Reindexes the file at absolute `value` if it belongs to the vault.
+local function reindex_path(value)
   local path = normalize(value)
   local v = state.pending or state.vault
   local rel = relative(v, path)
@@ -706,6 +721,72 @@ end
 
 -- Commands -----------------------------------------------------------------
 
+-- Folder for a note created from `source_rel`: Obsidian's "Default location
+-- for new notes" (`newFileLocation` in .obsidian/app.json), else the vault
+-- root, where Foam creates notes for placeholders.
+local function new_note_folder(v, source_rel)
+  if v.kind ~= "obsidian" then
+    return ""
+  end
+  local text = fs.read(v.root .. "/.obsidian/app.json")
+  local config = text and json.decode(text)
+  local location = type(config) == "table" and config.newFileLocation
+  if location == "current" then
+    return dirname(source_rel) or ""
+  elseif location == "folder" and type(config.newFileFolderPath) == "string" then
+    return clean_path(config.newFileFolderPath) or ""
+  end
+  return ""
+end
+
+-- Vault-relative path of the note following the unresolved `link` from
+-- `source_rel` creates, chosen so the link resolves to it: `/`, `./` and `../`
+-- paths (and Foam's Markdown links) where they point, `[[Folder/Name]]` from
+-- the vault root, a bare name in new_note_folder. Nil for attachments and for
+-- paths that leave the vault.
+local function new_note_path(v, link, source_rel)
+  local target = link_target(v, link)
+  local extension = basename(target):match("%.([^.]+)$")
+  if extension and ATTACHMENT_EXTENSIONS[extension:lower()] then
+    return nil
+  end
+  local first = target:sub(1, 1)
+  local path
+  if first == "." then
+    path = clean_path((dirname(source_rel) or "") .. "/" .. target)
+  elseif first == "/" or target:find("/", 1, true) then
+    path = clean_path(target)
+  else
+    local folder = new_note_folder(v, source_rel)
+    path = folder == "" and target or (folder .. "/" .. target)
+  end
+  if not path or path == "" then
+    return nil
+  end
+  if path:sub(-3):lower() ~= ".md" then
+    path = path .. ".md"
+  end
+  return path
+end
+
+-- Creates the note at vault-relative `rel` and indexes it. A file already
+-- there (one the index skips, say) is left as it is. Foam notes start with the
+-- title heading of Foam's default template; Obsidian notes start empty.
+local function create_note(v, rel)
+  local path = v.root .. "/" .. rel
+  if not fs.exists(path) then
+    local content = v.kind == "foam" and ("# " .. basename(rel):sub(1, -4) .. "\n\n") or ""
+    local ok, err = fs.write(path, content)
+    if not ok then
+      ttt.notify("VaulTTT: cannot create " .. rel .. ": " .. tostring(err), "error")
+      return false
+    end
+    ttt.notify("VaulTTT: created " .. rel)
+  end
+  reindex_path(path)
+  return true
+end
+
 -- The link (see scan_line) under the cursor, or nil.
 local function link_at_cursor()
   local line = editor.current_line()
@@ -732,13 +813,20 @@ local function follow_link()
   end
   local dest = link.target == "" and source or resolve_link(v, link, source)
   if not dest then
-    ttt.notify("VaulTTT: no note named " .. link.target, "warn")
-    return
+    dest = new_note_path(v, link, source)
+    if not dest then
+      ttt.notify("VaulTTT: no file named " .. link.target, "warn")
+      return
+    end
+    if not create_note(v, dest) then
+      return
+    end
   end
+  -- Unindexed when hidden, or created while a walk is still running.
   local file = v.files[dest]
   local line = nil
   local anchor = link.subpath:match("([^#]*)$")
-  if anchor ~= "" and file.is_note then
+  if anchor ~= "" and file and file.is_note then
     if anchor:sub(1, 1) == "^" then
       line = file.blocks[anchor:sub(2):lower()]
     else
@@ -786,7 +874,7 @@ ttt.register({
 })
 
 events.on("tab.change", on_active)
-events.on("file.save", on_save)
+events.on("file.save", reindex_path)
 
 -- tab.change does not fire again after Plugins: Reload, so pick up the
 -- active file directly.

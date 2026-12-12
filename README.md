@@ -9,7 +9,7 @@ Obsidian vault and Foam workspace support for [TTT Editor](https://tttedit.dev).
   - Backlinks to the active note, with line numbers.
   - Unresolved links across the vault, grouped by target.
   - Enter or click opens the linking line.
-- **Follow link** (`Ctrl+K G`): opens the wikilink or Markdown link under the cursor and jumps to the `#heading` or `#^block-id` it names.
+- **Follow link** (`Ctrl+K G`): opens the wikilink or Markdown link under the cursor and jumps to the `#heading` or `#^block-id` it names. Following an unresolved link creates the note (see below).
 - **Status bar:** shows the vault kind, name and note count. Click it to show the panel.
 - **Reindexing:** saving a note reindexes it. Run **VaulTTT: Reindex Vault** after you create, rename or delete files outside TTT.
 
@@ -48,6 +48,16 @@ In Foam workspaces, folders that Foam's default `foam.files.exclude` skips (`nod
 - Markdown links in Foam workspaces are paths, as in Foam: relative to the linking note, or to the vault root with a leading `/`, so `[todo](todo.md)` only finds a `todo.md` beside the note. In other vaults they resolve like wikilinks, as Obsidian's shortest-path links need.
 - A Markdown link's `#fragment` matches a heading by its text (Obsidian, `#Next%20Steps`) or by its slug (Foam, `#next-steps`).
 
+### Creating notes from unresolved links
+
+Following a link to a note that doesn't exist creates it, then opens it. The note goes where the link will find it:
+
+- `[[Name]]`: in Obsidian vaults, the folder set by **Default location for new notes** (`newFileLocation` and `newFileFolderPath` in `.obsidian/app.json`); otherwise the vault root, where Foam creates notes for placeholders.
+- `[[Folder/Name]]` and `[[/Folder/Name]]`: that path from the vault root.
+- `[[./Name]]`, `[[../Name]]`, and Markdown links in Foam workspaces: relative to the linking note.
+
+Obsidian notes start empty; Foam notes start with `# Name`, like Foam's default template. Foam's `.foam/templates/new-note.md` is not applied. A file that already exists at that path is opened, never overwritten. Links to attachments (`.png`, `.pdf`, …) are not created; they show a warning.
+
 ## Development
 
 TTT loads plugins from `~/.config/ttt/plugins/<name>/`, and the folder name must equal the manifest `name`. To develop in place:
@@ -81,3 +91,4 @@ tests/run.sh
 | `editor.read` | Link under the cursor |
 | `events.editor`, `events.file` | Active note changes, reindex on save |
 | `fs.read` | Reading the vault (workspace folders only) |
+| `fs.write` | Creating notes from unresolved links (workspace folders only) |
